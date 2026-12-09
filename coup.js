@@ -35,3 +35,10 @@ async function createGame(name, playerName){
         deck: {amount: 0, cards: {names:""}}
     });
 }
+
+createGame("test","kabalab");
+
+dataBase.ref("games").on("value", function (snapshot) {
+  const data = snapshot.exists() ? snapshot.val() : {};
+  console.log(data); 
+});

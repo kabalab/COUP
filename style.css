@@ -1,0 +1,16 @@
+body {
+    background-color: black;
+    color: white;
+}
+
+button {
+    outline: none;
+    border: 1px solid rgb(121, 121, 121);
+    background-color: rgb(97, 97, 97);
+    color: rgb(190, 190, 190);
+    cursor: pointer;
+}
+
+button:hover {
+    background-color: rgb(50, 50, 50);
+}

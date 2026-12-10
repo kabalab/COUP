@@ -30,15 +30,33 @@ async function createGame(name, playerName){
     const refernce = await dataBase.ref("game").push({
         name: name,
         started: false,
-        players: {name: playerName, status: "dead", cards: {name: "", alive:false}},
+        players: {player: {name: playerName, status: "dead", cards: {name: "", alive:false}}},
         turn: playerName,
         deck: {amount: 0, cards: {names:""}}
     });
 }
 
-createGame("test","kabalab");
-
-dataBase.ref("games").on("value", function (snapshot) {
+dataBase.ref("game").on("value", function (snapshot) {
   const data = snapshot.exists() ? snapshot.val() : {};
-  console.log(data); 
+  showGames(data);
+//   console.log(loopThroughDict(data)); 
 });
+
+// function loopThroughDict(dict){
+//     for (let key of Object.keys(dict)){
+//         // console.log(dict[key],(typeof(dict[key]) === 'object'),typeof(dict[key]));
+//         console.log(key,((typeof(dict[key]) === `object`) ? loopThroughDict(dict[key]) : typeof(dict[key])));
+//     }
+// }
+
+function showGames(data){
+    for (let key of Object.keys(data)){
+        let game = data[key];
+        let div = document.createElement("div");
+        div.innerHTML = `<h1>${(game["started"]) ? "In progress" : "Not started"}</h1>`;
+        console.log(game);
+        document.body.appendChild(div)
+    }
+}
+
+// createGame("test","kabalab");

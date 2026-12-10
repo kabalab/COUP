@@ -10,6 +10,13 @@ const firebaseConfig = {
 
 firebase.initializeApp(firebaseConfig);
 const dataBase = firebase.database();
+let data;
+let username = document.getElementById("user").value;
+
+function setUsername(name){
+    username = name;
+    showGames(data);
+}
 
 /*
 paths should be 
@@ -37,9 +44,9 @@ async function createGame(name, playerName){
 }
 
 dataBase.ref("game").on("value", function (snapshot) {
-  const data = snapshot.exists() ? snapshot.val() : {};
+  data = snapshot.exists() ? snapshot.val() : {};
+  console.log(data);
   showGames(data);
-//   console.log(loopThroughDict(data)); 
 });
 
 // function loopThroughDict(dict){
@@ -53,7 +60,12 @@ function showGames(data){
     for (let key of Object.keys(data)){
         let game = data[key];
         let div = document.createElement("div");
-        div.innerHTML = `<h1>${(game["started"]) ? "In progress" : "Not started"}</h1>`;
+        let numPlayers = Object.keys(game["players"]).length;
+        let playersIn = [];
+        for (let playerkey of Object.keys(game["players"])){
+            playersIn.push(game["players"][playerkey]["name"]);
+        }
+        div.innerHTML = `<h1>${(game["started"]) ? "In progress" : "Not started"}</h1><h2>${numPlayers} ${(numPlayers == 1) ? "person" : "people"} in game</h2><button>${(playersIn.includes(username)) ? "in game" : "not in game"}`;
         console.log(game);
         document.body.appendChild(div)
     }

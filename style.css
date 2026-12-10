@@ -14,3 +14,8 @@ button {
 button:hover {
     background-color: rgb(50, 50, 50);
 }
+
+div {
+    background: #333333;
+    width: max-content;
+}

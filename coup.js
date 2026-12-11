@@ -54,6 +54,14 @@ dataBase.ref("game").on("value", function (snapshot) {
   showGames(data);
 });
 
+function joinGame(key){
+    console.log("joining")
+}
+
+function spectateGame(key){
+    console.log("spectating")
+}
+
 function showGames(data){
     document.querySelectorAll(".game").forEach(game => {
         game.remove();
@@ -69,9 +77,19 @@ function showGames(data){
             playersNames.push(game["players"][playerkey]["name"]);
             playersKeys.push(playerkey);
         }
-        let buttonInfo = (game["started"]) ? ("'spectate(game)'>spectate<") : ((playersNames.includes(username) ? ((game["players"][playersKeys[playersNames.indexOf(username)]]["status"] == "dead") ? "'spectate(game)'>spectate<" : "'play()'>play<") : "'join(game)'>join game<"));
+        let buttonInfo = (game["started"])
+        ? '"spectateGame(game)">spectate<'
+        : (playersNames.includes(username)
+            ? (game["players"][playersKeys[playersNames.indexOf(username)]]["status"] == "dead"
+                ? '"spectateGame(key)">spectate<'
+                : '"play(key)">play<')
+            : '"joinGame(key)">join game<');
 
-        div.innerHTML = `<h1>${(game["started"]) ? "In progress" : "Not started"}</h1><h2>${numPlayers} ${(numPlayers == 1) ? "person" : "people"} in game</h2><button onclick=${buttonInfo}/button>`;
+        div.innerHTML = `
+            <h1>${game["started"] ? "In progress" : "Not started"}</h1>
+            <h2>${numPlayers} ${numPlayers == 1 ? "person" : "people"} in game</h2>
+            <button onclick=${buttonInfo}/button>
+        `;
         console.log(game);
         document.body.appendChild(div)
     }

@@ -31,6 +31,11 @@ game (game name)/
 ---deck (number of cards in deck)
 ------card (should have each card thats in there)
 
+acounts/
+---user 
+------name
+------password
+
 */
 
 async function createGame(name, playerName){
@@ -49,23 +54,24 @@ dataBase.ref("game").on("value", function (snapshot) {
   showGames(data);
 });
 
-// function loopThroughDict(dict){
-//     for (let key of Object.keys(dict)){
-//         // console.log(dict[key],(typeof(dict[key]) === 'object'),typeof(dict[key]));
-//         console.log(key,((typeof(dict[key]) === `object`) ? loopThroughDict(dict[key]) : typeof(dict[key])));
-//     }
-// }
-
 function showGames(data){
+    document.querySelectorAll(".game").forEach(game => {
+        game.remove();
+    });
     for (let key of Object.keys(data)){
         let game = data[key];
         let div = document.createElement("div");
+        div.classList.add("game");
         let numPlayers = Object.keys(game["players"]).length;
-        let playersIn = [];
+        let playersNames = [];
+        let playersKeys = [];
         for (let playerkey of Object.keys(game["players"])){
-            playersIn.push(game["players"][playerkey]["name"]);
+            playersNames.push(game["players"][playerkey]["name"]);
+            playersKeys.push(playerkey);
         }
-        div.innerHTML = `<h1>${(game["started"]) ? "In progress" : "Not started"}</h1><h2>${numPlayers} ${(numPlayers == 1) ? "person" : "people"} in game</h2><button>${(playersIn.includes(username)) ? "in game" : "not in game"}`;
+        let buttonInfo = (game["started"]) ? ("'spectate(game)'>spectate<") : ((playersNames.includes(username) ? ((game["players"][playersKeys[playersNames.indexOf(username)]]["status"] == "dead") ? "'spectate(game)'>spectate<" : "'play()'>play<") : "'join(game)'>join game<"));
+
+        div.innerHTML = `<h1>${(game["started"]) ? "In progress" : "Not started"}</h1><h2>${numPlayers} ${(numPlayers == 1) ? "person" : "people"} in game</h2><button onclick=${buttonInfo}/button>`;
         console.log(game);
         document.body.appendChild(div)
     }

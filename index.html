@@ -6,10 +6,106 @@
     <title>COUP</title>
     <link rel="stylesheet" href="style.css">
 </head>
-<body>
-    <input type="text" id="user" onkeyup="setUsername(this.value)" value="kabalab"/>
-    <input type="text" id="gameTitle" value="Game name"/>
-    <button onclick="createGame(document.getElementById('gameTitle').value,username)">Create game</button>
+<body class="theme-dark">
+    <header class="topbar">
+        <h1 class="title">COUP</h1>
+        <div class="topbar-actions">
+            <button type="button" id="btnRules">Rules</button>
+            <button type="button" id="btnSettings">Settings</button>
+            <span id="topUser" class="top-user hidden"></span>
+        </div>
+    </header>
+    <p id="fileProtocolWarn" class="panel msg hidden">
+        Cursor’s browser often breaks on <code>file://</code> pages (Firebase/scripts won’t load, so buttons do nothing).
+        Open <strong>http://localhost:3456</strong> instead (run <code>npx serve -l 3456</code> in this folder), or use Chrome/Edge.
+    </p>
+
+    <!-- Rules (inline page panel, not a dialog) -->
+    <section id="rulesPanel" class="panel rules-panel hidden" aria-label="Coup rules">
+        <div class="modal-head">
+            <h2>Rules</h2>
+            <button type="button" id="btnCloseRules">Close</button>
+        </div>
+        <img src="images/Rules.png" alt="Coup rules reference sheet" class="rules-img">
+        <h3>Characters</h3>
+        <div class="card-gallery">
+            <figure><img src="images/Duke.png" alt="Duke"><figcaption>Duke</figcaption></figure>
+            <figure><img src="images/Assassin.png" alt="Assassin"><figcaption>Assassin</figcaption></figure>
+            <figure><img src="images/Captain.png" alt="Captain"><figcaption>Captain</figcaption></figure>
+            <figure><img src="images/Ambassador.png" alt="Ambassador"><figcaption>Ambassador</figcaption></figure>
+            <figure><img src="images/Contessa.png" alt="Contessa"><figcaption>Contessa</figcaption></figure>
+        </div>
+    </section>
+
+    <!-- Auth: only when logged out -->
+    <section id="authPanel" class="panel">
+        <h2>Account</h2>
+        <div id="authLoggedOut">
+            <label>Username <input type="text" id="authUser" autocomplete="username"></label>
+            <label>Password <input type="password" id="authPass" autocomplete="current-password"></label>
+            <div class="row">
+                <button type="button" id="btnCreateAccount">Create account</button>
+                <button type="button" id="btnLogin">Login</button>
+            </div>
+            <p id="authMessage" class="msg"></p>
+        </div>
+    </section>
+
+    <!-- Lobby (hidden while in a room) -->
+    <section id="lobbyPanel" class="panel hidden">
+        <h2>Lobby</h2>
+        <div id="lobbyControls">
+            <label>Game name <input type="text" id="gameTitle" value="Game name"></label>
+            <button type="button" id="btnCreateGame">Create game</button>
+        </div>
+        <div id="gameList"></div>
+    </section>
+
+    <section id="waitingPanel" class="panel hidden">
+        <div id="waitingRoom"></div>
+    </section>
+
+    <section id="tablePanel" class="panel hidden">
+        <div id="table"></div>
+    </section>
+
+    <!-- Persistent chat (outside table re-renders so sends work mid-game) -->
+    <section id="chatPanel" class="panel hidden" data-game-key="">
+        <div class="chat-box">
+            <strong>Chat</strong>
+            <div class="chat-messages" id="chatMessages"></div>
+            <div class="chat-input-row">
+                <input type="text" id="chatInput" maxlength="200" placeholder="Say something (card names censored)" autocomplete="off">
+                <button type="button" id="btnSendChat">Send</button>
+            </div>
+        </div>
+    </section>
+
+    <!-- User settings (modal) -->
+    <div id="settingsModal" class="modal hidden" role="dialog" aria-label="Settings">
+        <div class="modal-inner">
+            <div class="modal-head">
+                <h2>Settings</h2>
+                <button type="button" id="btnCloseSettings">Close</button>
+            </div>
+            <label class="check">
+                <input type="checkbox" id="prefLightMode">
+                Light mode
+            </label>
+            <label class="check">
+                <input type="checkbox" id="prefShowCardArt" checked>
+                Show card pictures
+            </label>
+            <label class="check">
+                <input type="checkbox" id="prefCompactLog">
+                Compact event log (only actions, challenges, blocks)
+            </label>
+            <div class="row">
+                <button type="button" id="btnLogoutSettings">Logout</button>
+            </div>
+        </div>
+    </div>
+
     <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
     <script src="coup.js"></script>

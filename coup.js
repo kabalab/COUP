@@ -60,6 +60,7 @@ const DEFAULT_TIMER = 60;
 const DEFAULT_SETTINGS = {
   allowLargeGame: false,
   spectatorsSeeCards: false,
+  lockSpectatorsAfterStart: false,
   deadCanSeeCards: true,
   turnTimerSec: DEFAULT_TIMER,
   challengeTimerSec: DEFAULT_TIMER
@@ -299,6 +300,7 @@ async function saveHostDefaultsToAccount(settings) {
   await dataBase.ref(`accounts/${username}/hostDefaults`).set({
     allowLargeGame: !!settings.allowLargeGame,
     spectatorsSeeCards: !!settings.spectatorsSeeCards,
+    lockSpectatorsAfterStart: !!settings.lockSpectatorsAfterStart,
     deadCanSeeCards: settings.deadCanSeeCards !== false,
     turnTimerSec: Number(settings.turnTimerSec) || 0,
     challengeTimerSec: Number(settings.challengeTimerSec) || 0
@@ -319,6 +321,16 @@ function shuffle(arr) {
 
 function gameSettings(game) {
   return Object.assign({}, DEFAULT_SETTINGS, game && game.settings ? game.settings : {});
+}
+
+/** Host option: block brand-new spectators once play is underway. */
+function spectatorsLockedAfterStart(game) {
+  return !!(
+    game &&
+    game.started &&
+    game.phase !== "gameOver" &&
+    gameSettings(game).lockSpectatorsAfterStart
+  );
 }
 
 function effectiveMax(game) {
@@ -907,6 +919,11 @@ async function spectateGame(gameKey) {
     alert("You are banned from this game.");
     return;
   }
+  // New joiners only — exited mid-game players may still return as spectators
+  if (spectatorsLockedAfterStart(game) && !game.players?.[username]) {
+    alert("Host locked spectating after the game started.");
+    return;
+  }
 
   const result = await dataBase.ref(`game/${gameKey}`).transaction((g) => {
     if (!g) return;
@@ -924,6 +941,7 @@ async function spectateGame(gameKey) {
     }
 
     if (!g.players[username]) {
+      if (spectatorsLockedAfterStart(g)) return;
       g.players[username] = { status: "spectating", coins: 0, cards: [] };
       pushLog(g, `${username} is spectating.`);
       return g;
@@ -1864,11 +1882,14 @@ function renderLobby() {
       : seated;
     const specNames = spectators(game).filter((n) => game.players[n] && !game.players[n].exited);
 
+    const canSpectate =
+      !spectatorsLockedAfterStart(game) || !!game.players?.[username];
     let actions = "";
     if (!banned) {
       if (!game.started && !full) actions += `<button type="button" data-act="join">Join</button>`;
       if (!game.started && full) actions += `<span class="msg">Full</span>`;
-      actions += `<button type="button" data-act="spectate">Spectate</button>`;
+      if (canSpectate) actions += `<button type="button" data-act="spectate">Spectate</button>`;
+      else if (game.started) actions += `<span class="msg">Spectating locked</span>`;
     } else {
       actions = `<span class="msg">Banned</span>`;
     }
@@ -1907,6 +1928,10 @@ function hostSettingsHTML(game) {
         Spectators can view cards
       </label>
       <label class="check">
+        <input type="checkbox" id="setLockSpec" ${s.lockSpectatorsAfterStart ? "checked" : ""}>
+        No new spectators after the game starts
+      </label>
+      <label class="check">
         <input type="checkbox" id="setDeadCards" ${s.deadCanSeeCards !== false ? "checked" : ""}>
         Dead players can view cards
       </label>
@@ -1931,6 +1956,7 @@ function wireHostSettings(key) {
   };
   bind("setAllowLarge", (el) => ({ allowLargeGame: el.checked }));
   bind("setSpecCards", (el) => ({ spectatorsSeeCards: el.checked }));
+  bind("setLockSpec", (el) => ({ lockSpectatorsAfterStart: el.checked }));
   bind("setDeadCards", (el) => ({ deadCanSeeCards: el.checked }));
   bind("setTurnTimer", (el) => ({ turnTimerSec: Math.max(0, Math.min(300, Number(el.value) || 0)) }));
   bind("setChalTimer", (el) => ({ challengeTimerSec: Math.max(0, Math.min(300, Number(el.value) || 0)) }));
@@ -1993,7 +2019,7 @@ function renderWaitingRoom(key, game) {
           }</div>`
         : ""
     }
-    ${isHost ? hostSettingsHTML(game) : `<p class="msg">Large: ${s.allowLargeGame ? "yes" : "no"} · Spec cards: ${s.spectatorsSeeCards ? "yes" : "no"} · Dead cards: ${s.deadCanSeeCards !== false ? "yes" : "no"} · Timers ${s.turnTimerSec}/${s.challengeTimerSec}s</p>`}
+    ${isHost ? hostSettingsHTML(game) : `<p class="msg">Large: ${s.allowLargeGame ? "yes" : "no"} · Spec cards: ${s.spectatorsSeeCards ? "yes" : "no"} · Lock specs after start: ${s.lockSpectatorsAfterStart ? "yes" : "no"} · Dead cards: ${s.deadCanSeeCards !== false ? "yes" : "no"} · Timers ${s.turnTimerSec}/${s.challengeTimerSec}s</p>`}
     ${
       isHost && eligibleHostNames(game).some((n) => n !== username)
         ? `<div class="row">Transfer host to

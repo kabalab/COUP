@@ -43,6 +43,11 @@ body {
     margin: 0;
     padding: 16px;
     line-height: 1.4;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+    box-sizing: border-box;
 }
 
 .topbar {
@@ -52,6 +57,7 @@ body {
     justify-content: space-between;
     gap: 8px;
     margin-bottom: 12px;
+    width: min(1200px, 100%);
 }
 
 .title {
@@ -73,10 +79,34 @@ body {
 
 .panel {
     background: var(--panel);
-    width: min(860px, 100%);
+    width: min(960px, 100%);
     padding: 12px 14px;
-    margin-bottom: 14px;
+    margin: 0 auto 14px;
     box-sizing: border-box;
+}
+
+#tablePanel {
+    width: min(1200px, 100%);
+}
+
+@media (min-width: 1400px) {
+    #tablePanel {
+        width: min(1400px, 100%);
+    }
+    :root {
+        --card-w: 70px;
+        --card-h: 98px;
+    }
+}
+
+@media (min-width: 1800px) {
+    #tablePanel {
+        width: min(1600px, 100%);
+    }
+    :root {
+        --card-w: 80px;
+        --card-h: 112px;
+    }
 }
 
 .panel h2 {
@@ -183,10 +213,16 @@ button:disabled {
 /* Gold ring for whose turn it is; sits outside the white "you" border */
 .player-card.their-turn {
     box-shadow: 0 0 0 3px #d4a017, 0 0 10px rgba(212, 160, 23, 0.45);
+    animation: turn-pulse 1.6s ease-in-out infinite;
 }
 
 .player-card.you.their-turn {
     box-shadow: 0 0 0 3px #d4a017, 0 0 12px rgba(212, 160, 23, 0.55);
+}
+
+.player-card.is-exchanging {
+    box-shadow: 0 0 0 3px #6af, 0 0 12px rgba(102, 170, 255, 0.4);
+    animation: exchange-glow 1.4s ease-in-out infinite;
 }
 
 .turn-tag {
@@ -197,6 +233,7 @@ button:disabled {
 
 .player-card.eliminated {
     opacity: 0.65;
+    transition: opacity 0.4s ease;
 }
 
 .cards-row {
@@ -411,4 +448,145 @@ body.cards-text-only .card-hidden {
 .banned-list {
     margin: 6px 0;
     font-size: 0.9rem;
+}
+
+.phase-banner {
+    font-size: 1.15rem;
+    font-weight: bold;
+    margin: 8px 0 6px;
+    padding: 10px 12px;
+    background: var(--panel-3);
+    border-left: 4px solid #d4a017;
+}
+
+.phase-banner.is-paused {
+    border-left-color: var(--warn);
+    color: var(--warn);
+}
+
+.proof-banner {
+    margin: 8px 0;
+    padding: 8px 10px;
+    border: 1px solid var(--ok);
+    color: var(--ok);
+    background: var(--panel-3);
+}
+
+.proof-card {
+    outline: 2px solid var(--ok);
+    border-radius: 2px;
+}
+
+.exchange-pool {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin: 10px 0;
+}
+
+.exchange-pick {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 6px;
+    background: var(--panel-2);
+    border: 2px solid var(--border);
+    cursor: pointer;
+    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.exchange-pick:hover {
+    transform: translateY(-3px);
+}
+
+.exchange-pick.is-selected {
+    border-color: #6af;
+    box-shadow: 0 0 0 2px rgba(102, 170, 255, 0.45);
+    transform: translateY(-4px) scale(1.04);
+}
+
+.exchange-pick .ex-tag {
+    font-size: 0.65rem;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.exchange-card-wrap {
+    display: inline-flex;
+}
+
+.phase-box {
+    animation: phase-in 0.28s ease-out;
+}
+
+.coin-count {
+    font-variant-numeric: tabular-nums;
+    font-weight: bold;
+}
+
+@keyframes turn-pulse {
+    0%, 100% { box-shadow: 0 0 0 3px #d4a017, 0 0 8px rgba(212, 160, 23, 0.35); }
+    50% { box-shadow: 0 0 0 4px #f0c040, 0 0 16px rgba(212, 160, 23, 0.65); }
+}
+
+@keyframes exchange-glow {
+    0%, 100% { box-shadow: 0 0 0 3px #6af, 0 0 8px rgba(102, 170, 255, 0.3); }
+    50% { box-shadow: 0 0 0 4px #9cf, 0 0 16px rgba(102, 170, 255, 0.55); }
+}
+
+@keyframes phase-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+@keyframes deal-in {
+    from { opacity: 0; transform: translateY(-10px) scale(0.92); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes reveal-flip {
+    from { transform: rotateY(70deg); opacity: 0.3; filter: brightness(1.4); }
+    to { transform: rotateY(0); opacity: 0.45; filter: grayscale(0.35); }
+}
+
+@keyframes soft-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.72; }
+}
+
+.anim-fade-in {
+    animation: fade-in 0.35s ease-out;
+}
+
+.anim-deal {
+    animation: deal-in 0.4s ease-out both;
+}
+
+.anim-reveal {
+    animation: reveal-flip 0.45s ease-out;
+}
+
+.anim-pulse {
+    animation: soft-pulse 1.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .player-card.their-turn,
+    .player-card.is-exchanging,
+    .anim-fade-in,
+    .anim-deal,
+    .anim-reveal,
+    .anim-pulse,
+    .phase-box,
+    .exchange-pick {
+        animation: none !important;
+        transition: none !important;
+    }
 }

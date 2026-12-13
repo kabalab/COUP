@@ -68,6 +68,7 @@ const DEFAULT_SETTINGS = {
 
 let gamesData = {};
 let chatData = {}; // separate from game state so turns don't wipe chat
+let presenceData = {}; // gameKey -> { username: true }
 let username = "";
 let loggedIn = false;
 let prevStarted = {};
@@ -82,6 +83,14 @@ let lastRoomKey = null;
 let autoPassBusy = false;
 let chatDraft = "";
 let autoPassOpen = false;
+/** Firebase server skew so every client shares the same timer clock */
+let serverTimeOffset = 0;
+let presenceRef = null;
+let presenceGameKey = null;
+/** Players we've seen connected this session (used to detect tab-close drops) */
+let seenPresent = {};
+let disconnectTimers = {};
+let leaveOnCloseBusy = false;
 
 // -----------------------------------------------------------------------------
 // Prefs
@@ -512,19 +521,39 @@ function leftMidBlocked(game, name) {
   return !!(game.leftMidGame && game.leftMidGame[name] && game.started && game.phase !== "gameOver");
 }
 
+function nowMs() {
+  return Date.now() + serverTimeOffset;
+}
+
+function actionShortLabel(actionId) {
+  const def = ACTIONS[actionId];
+  if (!def) return actionId || "action";
+  return String(def.label).replace(/\s*\([^)]*\)\s*/g, "").trim() || def.label;
+}
+
+function playerCoins(game, name) {
+  return Math.max(0, Number(game.players?.[name]?.coins) || 0);
+}
+
+function stealTargets(game, actor) {
+  return livingNames(game).filter((n) => n !== actor && playerCoins(game, n) > 0);
+}
+
 function setDeadline(game, kind) {
   const s = gameSettings(game);
   const sec =
     kind === "challenge"
       ? Number(s.challengeTimerSec) || 0
       : Number(s.turnTimerSec) || 0;
-  if (sec <= 0 || game.phase === "gameOver" || game.phase === "lobby") {
+  if (sec <= 0 || game.phase === "gameOver" || game.phase === "lobby" || game.paused) {
     game.deadline = null;
     game.deadlineKind = null;
+    game.pauseRemainingMs = null;
     return;
   }
-  game.deadline = Date.now() + sec * 1000;
+  game.deadline = nowMs() + sec * 1000;
   game.deadlineKind = kind;
+  game.pauseRemainingMs = null;
 }
 
 function normalizeGameArrays(game) {
@@ -631,6 +660,16 @@ function beginLoseInfluence(game, loser, afterLose) {
   setDeadline(game, "challenge");
 }
 
+function finishPendingProveReplace(game) {
+  const pr = game.phaseData && game.phaseData.proofReveal;
+  if (!pr || !pr.player || !pr.role) {
+    if (game.phaseData) game.phaseData.proofReveal = null;
+    return;
+  }
+  replaceProvenCard(game, pr.player, pr.role);
+  game.phaseData.proofReveal = null;
+}
+
 function resumeAfterLose(game) {
   if (game.phase === "gameOver") return;
   const after = game.phaseData.afterLose;
@@ -642,8 +681,16 @@ function resumeAfterLose(game) {
     return resolveSuccessfulAction(game);
   }
   if (after === "actionFailedNextTurn") return advanceTurn(game);
-  if (after === "continueChallengeAction") return afterActionChallengePasses(game);
-  if (after === "continueChallengeBlock") return onBlockStands(game);
+  if (after === "continueChallengeAction") {
+    // Only shuffle the proven card if the game continues — game-ending
+    // challenges keep the proven card in hand (no silent swap).
+    finishPendingProveReplace(game);
+    return afterActionChallengePasses(game);
+  }
+  if (after === "continueChallengeBlock") {
+    finishPendingProveReplace(game);
+    return onBlockStands(game);
+  }
   advanceTurn(game);
 }
 
@@ -715,19 +762,8 @@ function forceSpectateDownToSix(game) {
 }
 
 function censorChatText(text) {
-  let out = String(text || "");
-  const words = [
-    ...ROLES,
-    ...Object.values(ROLE_LABEL),
-    "exchange",
-    "Exchange",
-    "EXCHANGE"
-  ];
-  for (const w of words) {
-    const re = new RegExp(w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
-    out = out.replace(re, "***");
-  }
-  return out;
+  // Card names are allowed in chat — no censoring
+  return String(text || "");
 }
 
 // -----------------------------------------------------------------------------
@@ -854,10 +890,12 @@ async function leaveGameEntirely(gameKey) {
     }
   } catch (err) {
     console.error("Leave failed:", err);
-    alert("Could not leave the game. Try again.");
+    if (!leaveOnCloseBusy) alert("Could not leave the game. Try again.");
   }
+  if (presenceGameKey === gameKey) detachPresence();
   chatDraft = "";
   resetSessionAuto();
+  leaveOnCloseBusy = false;
 }
 
 function isExited(game, name) {
@@ -1139,6 +1177,9 @@ async function startGame(gameKey) {
     game.phase = "action";
     game.phaseData = {};
     game.leftMidGame = {};
+    game.paused = false;
+    game.pauseRemainingMs = null;
+    game.log = [];
     setDeadline(game, "turn");
     pushLog(game, `Game started${useDouble ? " with a double deck" : ""}. ${seatOrder[0]} goes first.`);
     return game;
@@ -1174,7 +1215,9 @@ async function hostNewGame(gameKey) {
       }
     }
 
-    game.seatOrder = keep.filter((n) => game.players[n] && !(game.banned && game.banned[n]));
+    game.seatOrder = shuffle(
+      keep.filter((n) => game.players[n] && !(game.banned && game.banned[n]))
+    );
     if (!gameSettings(game).allowLargeGame) forceSpectateDownToSix(game);
 
     game.started = false;
@@ -1182,8 +1225,12 @@ async function hostNewGame(gameKey) {
     game.phaseData = {};
     game.deck = [];
     game.deadline = null;
-    game.turn = game.host;
-    pushLog(game, "New game lobby opened (bans kept).");
+    game.deadlineKind = null;
+    game.paused = false;
+    game.pauseRemainingMs = null;
+    game.turn = game.seatOrder[0] || game.host;
+    game.log = [];
+    pushLog(game, "New game lobby opened (seats randomized, log cleared).");
     return game;
   });
   resetSessionAuto();
@@ -1229,14 +1276,50 @@ async function sendChat(gameKey, text) {
 // -----------------------------------------------------------------------------
 // Engine
 // -----------------------------------------------------------------------------
-async function updateGame(gameKey, mutator) {
+async function updateGame(gameKey, mutator, opts = {}) {
   const result = await dataBase.ref(`game/${gameKey}`).transaction((game) => {
     if (!game || !game.started) return;
     normalizeGameArrays(game);
+    if (game.paused && !opts.allowWhenPaused) return;
     if (mutator(game) === false) return;
     return game;
   });
   return result.committed;
+}
+
+async function togglePauseGame(gameKey) {
+  if (!requireLogin()) return;
+  await updateGame(
+    gameKey,
+    (game) => {
+      if (game.host !== username) return false;
+      if (game.phase === "gameOver") return false;
+      if (game.paused) {
+        const remaining = Number(game.pauseRemainingMs) || 0;
+        game.paused = false;
+        game.pauseRemainingMs = null;
+        if (remaining > 0 && game.deadlineKind) {
+          game.deadline = nowMs() + remaining;
+        } else if (game.deadlineKind) {
+          setDeadline(game, game.deadlineKind);
+        } else {
+          game.deadline = null;
+        }
+        pushLog(game, "Host resumed the game.");
+      } else {
+        if (game.deadline) {
+          game.pauseRemainingMs = Math.max(0, game.deadline - nowMs());
+        } else {
+          game.pauseRemainingMs = null;
+        }
+        game.deadline = null;
+        game.paused = true;
+        pushLog(game, "Host paused the game.");
+      }
+      return true;
+    },
+    { allowWhenPaused: true }
+  );
 }
 
 function initResponseMap(names) {
@@ -1274,6 +1357,10 @@ async function declareAction(gameKey, actionId, target) {
       if (!target || !game.players[target] || game.players[target].status !== "alive" || target === username) {
         return false;
       }
+    }
+    if (actionId === "steal") {
+      // Only players with at least 1 coin are valid steal targets
+      if (!stealTargets(game, username).includes(target)) return false;
     }
     if (def.coins > 0) me.coins -= def.coins;
 
@@ -1429,13 +1516,16 @@ async function respondChallengeAction(gameKey, challenge) {
     pd.responses[username] = "challenge";
     const actor = pd.actor;
     const role = pd.claimedRole;
-    pushLog(game, `${username} challenges ${actor}'s ${ROLE_LABEL[role]}!`, true);
+    const actLabel = actionShortLabel(pd.action);
+    pushLog(game, `${username} challenges ${actor}'s ${actLabel}!`, true);
     if (hasHiddenRole(game.players[actor], role)) {
-      pushLog(game, `${actor} proves ${ROLE_LABEL[role]}.`, true);
-      replaceProvenCard(game, actor, role);
+      pushLog(game, `${actor} proves ${ROLE_LABEL[role]} (had ${actLabel}).`, true);
+      // Defer shuffle until after the challenger loses — if that ends the
+      // game, keep the proven card (no silent swap on the winner).
+      pd.proofReveal = { player: actor, role };
       beginLoseInfluence(game, username, "continueChallengeAction");
     } else {
-      pushLog(game, `${actor} was bluffing!`, true);
+      pushLog(game, `${actor} was bluffing ${actLabel}!`, true);
       beginLoseInfluence(game, actor, "actionFailedNextTurn");
     }
     return true;
@@ -1501,10 +1591,11 @@ async function respondChallengeBlock(gameKey, challenge) {
     pd.responses[username] = "challenge";
     const blocker = pd.blocker;
     const role = pd.blockRole;
-    pushLog(game, `${username} challenges ${blocker}'s ${ROLE_LABEL[role]} block!`, true);
+    const actLabel = actionShortLabel(pd.action);
+    pushLog(game, `${username} challenges ${blocker}'s block of ${actLabel}!`, true);
     if (hasHiddenRole(game.players[blocker], role)) {
-      pushLog(game, `${blocker} proves ${ROLE_LABEL[role]}.`, true);
-      replaceProvenCard(game, blocker, role);
+      pushLog(game, `${blocker} proves ${ROLE_LABEL[role]} (block stands).`, true);
+      pd.proofReveal = { player: blocker, role };
       beginLoseInfluence(game, username, "continueChallengeBlock");
     } else {
       pushLog(game, `${blocker} was bluffing the block!`, true);
@@ -1649,7 +1740,8 @@ function applyTimeout(game) {
 
 async function handleTimeout(gameKey) {
   await updateGame(gameKey, (game) => {
-    if (!game.deadline || Date.now() < game.deadline) return false;
+    if (game.paused) return false;
+    if (!game.deadline || nowMs() < game.deadline) return false;
     return applyTimeout(game);
   });
 }
@@ -1658,20 +1750,37 @@ function tickTimers() {
   const key = myMembershipKey();
   if (!key) return;
   const game = gamesData[key];
-  if (!game?.started || !game.deadline) return;
-  const left = Math.max(0, Math.ceil((game.deadline - Date.now()) / 1000));
+  if (!game?.started) return;
+  maybeForceLeaveDisconnected(key, game);
   const el = document.getElementById("turnTimerDisplay");
+  if (game.paused) {
+    if (el) {
+      const left = Math.max(0, Math.ceil((Number(game.pauseRemainingMs) || 0) / 1000));
+      el.textContent = left ? `Paused · ${left}s left when resumed` : "Paused";
+      el.classList.add("warn");
+    }
+    return;
+  }
+  if (!game.deadline) {
+    if (el) {
+      el.textContent = "";
+      el.classList.remove("warn");
+    }
+    maybeAutoPass(key, game);
+    return;
+  }
+  const left = Math.max(0, Math.ceil((game.deadline - nowMs()) / 1000));
   if (el) {
     const label = game.deadlineKind === "challenge" ? "Challenge/block timer" : "Turn timer";
     el.textContent = `${label}: ${left}s`;
     el.classList.toggle("warn", left > 0 && left <= 10);
   }
-  if (Date.now() >= game.deadline) handleTimeout(key);
+  if (nowMs() >= game.deadline) handleTimeout(key);
   maybeAutoPass(key, game);
 }
 
 function maybeAutoPass(key, game) {
-  if (autoPassBusy || !game?.started) return;
+  if (autoPassBusy || !game?.started || game.paused) return;
   const me = game.players[username];
   if (!me || me.status !== "alive") return;
   const pd = game.phaseData || {};
@@ -1761,6 +1870,137 @@ function showHiddenFace(game, ownerName) {
   return false;
 }
 
+function phaseStatusText(game) {
+  const pd = game.phaseData || {};
+  if (game.paused) return "Game paused by host";
+  if (game.phase === "action") return `${game.turn}'s turn — choosing an action`;
+  if (game.phase === "challengeAction") {
+    return `${pd.actor} claims ${actionShortLabel(pd.action)} — challenge or pass`;
+  }
+  if (game.phase === "block") {
+    return `Block ${actionShortLabel(pd.action)} by ${pd.actor}?`;
+  }
+  if (game.phase === "challengeBlock") {
+    return `${pd.blocker} blocked ${actionShortLabel(pd.action)} — challenge the block?`;
+  }
+  if (game.phase === "loseInfluence") {
+    return `${pd.pendingLosePlayer} must lose an influence`;
+  }
+  if (game.phase === "exchange") {
+    const n = (pd.exchangePool || []).length;
+    return `${pd.actor} exchanging with the Court (${n} cards → keep ${pd.exchangeKeepCount || 2})`;
+  }
+  if (game.phase === "gameOver") return `${pd.winner || "Nobody"} wins`;
+  return game.phase || "";
+}
+
+function detachPresence() {
+  if (presenceRef) {
+    try {
+      presenceRef.onDisconnect().cancel();
+    } catch (e) {}
+    try {
+      presenceRef.remove();
+    } catch (e) {}
+  }
+  presenceRef = null;
+  presenceGameKey = null;
+}
+
+function attachPresence(gameKey) {
+  if (!dataBase || !username || !gameKey) return;
+  if (presenceGameKey === gameKey && presenceRef) return;
+  detachPresence();
+  presenceGameKey = gameKey;
+  presenceRef = dataBase.ref(`presence/${gameKey}/${username}`);
+  presenceRef.set(true);
+  presenceRef.onDisconnect().remove();
+}
+
+async function forceLeaveDisconnectedPlayer(gameKey, target) {
+  if (!target || target === username) return;
+  await dataBase.ref(`game/${gameKey}`).transaction((g) => {
+    if (!g || !g.started || g.phase === "gameOver") return;
+    if (!g.players?.[target] || g.players[target].exited) return;
+    normalizeGameArrays(g);
+    const status = g.players[target].status;
+    if (status === "alive") {
+      revealAllAndEliminate(g, target, `${target} disconnected and is out.`);
+      if (!g.leftMidGame) g.leftMidGame = {};
+      g.leftMidGame[target] = true;
+      g.players[target].exited = true;
+      if (g.turn === target) {
+        if (!checkWinner(g)) advanceTurn(g);
+      } else {
+        checkWinner(g);
+      }
+      if (!hasActiveMembers(g)) return null;
+      return g;
+    }
+    if (status === "eliminated") {
+      g.players[target].exited = true;
+      if (!g.leftMidGame) g.leftMidGame = {};
+      g.leftMidGame[target] = true;
+      pushLog(g, `${target} disconnected.`, true);
+      if (!hasActiveMembers(g)) return null;
+      return g;
+    }
+    if (status === "spectating") {
+      return removePlayerFromGame(g, target, `${target} disconnected.`);
+    }
+    return;
+  });
+}
+
+function maybeForceLeaveDisconnected(gameKey, game) {
+  if (!game?.started || game.phase === "gameOver") return;
+  const present = presenceData[gameKey] || {};
+  if (!seenPresent[gameKey]) seenPresent[gameKey] = {};
+  for (const name of Object.keys(present)) {
+    if (present[name]) {
+      seenPresent[gameKey][name] = true;
+      const tid = `${gameKey}:${name}`;
+      if (disconnectTimers[tid]) {
+        clearTimeout(disconnectTimers[tid]);
+        delete disconnectTimers[tid];
+      }
+    }
+  }
+  for (const name of Object.keys(game.players || {})) {
+    const p = game.players[name];
+    if (!p || p.exited) continue;
+    if (!seenPresent[gameKey][name]) continue;
+    if (present[name]) continue;
+    const tid = `${gameKey}:${name}`;
+    if (disconnectTimers[tid]) continue;
+    // Grace period so a refresh can re-attach presence without a false leave
+    disconnectTimers[tid] = setTimeout(() => {
+      delete disconnectTimers[tid];
+      const stillGone = !(presenceData[gameKey] || {})[name];
+      const g = gamesData[gameKey];
+      if (!stillGone || !g?.players?.[name] || g.players[name].exited) return;
+      seenPresent[gameKey][name] = false;
+      forceLeaveDisconnectedPlayer(gameKey, name);
+    }, 4000);
+  }
+}
+
+function leaveGameOnClose(ev) {
+  if (ev && ev.type === "pagehide" && ev.persisted) return;
+  if (leaveOnCloseBusy || !loggedIn) return;
+  const key = myMembershipKey();
+  if (!key) {
+    detachPresence();
+    return;
+  }
+  leaveOnCloseBusy = true;
+  try {
+    detachPresence();
+    // Best-effort; Firebase may still complete the write on unload
+    leaveGameEntirely(key);
+  } catch (e) {}
+}
+
 function updateChatPanel(key, { keepFocus = false } = {}) {
   const panel = document.getElementById("chatPanel");
   const input = document.getElementById("chatInput");
@@ -1848,12 +2088,14 @@ function renderAll(opts = {}) {
   updateShellVisibility(!!game, !!(game && game.started));
 
   if (!game) {
+    detachPresence();
     if (loggedIn) renderLobby();
     document.getElementById("waitingRoom").innerHTML = "";
     document.getElementById("table").innerHTML = "";
     updateChatPanel(null);
     return;
   }
+  attachPresence(key);
   if (!game.started) renderWaitingRoom(key, game);
   else renderTable(key, game);
   updateChatPanel(key, { keepFocus: !!opts.keepChatFocus });
@@ -2111,10 +2353,18 @@ function renderTable(key, game) {
   const pd = game.phaseData || {};
   const isHost = game.host === username;
   const s = gameSettings(game);
+  const statusText = phaseStatusText(game);
 
   let html = `<h2>${escapeHtml(game.name)}</h2>`;
-  html += `<div>Turn: <strong>${escapeHtml(game.turn || "")}</strong> · Phase: ${escapeHtml(game.phase || "")}</div>`;
+  html += `<div class="phase-banner ${game.paused ? "is-paused" : ""} anim-fade-in">${escapeHtml(statusText)}</div>`;
+  html += `<div>Turn: <strong>${escapeHtml(game.turn || "")}</strong></div>`;
   html += `<div id="turnTimerDisplay" class="timer"></div>`;
+  if (isHost && game.phase !== "gameOver") {
+    html += `<div class="row"><button type="button" id="btnTogglePause">${game.paused ? "Resume game" : "Pause game"}</button></div>`;
+  }
+  if (pd.proofReveal && pd.proofReveal.player) {
+    html += `<div class="proof-banner anim-pulse">Proof: ${escapeHtml(pd.proofReveal.player)} shows ${escapeHtml(ROLE_LABEL[pd.proofReveal.role] || pd.proofReveal.role)}</div>`;
+  }
 
   if (canPeekOthers(game)) {
     html += `<label class="check"><input type="checkbox" id="togglePeek" ${peekOthers ? "checked" : ""}> Show other players' cards</label>`;
@@ -2124,7 +2374,7 @@ function renderTable(key, game) {
   }
 
   if (game.phase === "gameOver") {
-    html += `<p class="winner">${escapeHtml(pd.winner || "Nobody")} wins!</p>`;
+    html += `<p class="winner anim-fade-in">${escapeHtml(pd.winner || "Nobody")} wins!</p>`;
     if (isHost) html += `<div class="row"><button type="button" id="btnHostNewGame">Start new game</button></div>`;
   }
 
@@ -2137,17 +2387,39 @@ function renderTable(key, game) {
     const isYou = name === username;
     const isTurn =
       game.phase !== "gameOver" &&
+      !game.paused &&
       p.status === "alive" &&
       name === game.turn;
-    const cardHtml = cards
-      .map((c) => {
-        if (c.revealed) return cardVisual(c.role, true, true);
-        return cardVisual(c.role, showHiddenFace(game, name), false);
-      })
-      .join("");
-    html += `<div class="player-card ${isYou ? "you" : ""} ${isTurn ? "their-turn" : ""} ${p.status === "eliminated" ? "eliminated" : ""}">
-      <div><strong>${escapeHtml(name)}</strong>${isYou ? " (you)" : ""}${isTurn ? ' <span class="turn-tag">turn</span>' : ""} ${isHost && name !== username ? playerAdminButtons(game, name, true) : ""}</div>
-      <div>${p.coins || 0} coins · ${p.status}</div>
+    const exchanging = game.phase === "exchange" && pd.actor === name && Array.isArray(pd.exchangePool);
+    let cardHtml = "";
+    if (exchanging) {
+      // Show the full 4-card (or 3) court pool while exchanging
+      cardHtml = pd.exchangePool
+        .map((role) => {
+          const show = name === username || showHiddenFace(game, name) || (canPeekOthers(game) && peekOthers);
+          return `<div class="exchange-card-wrap anim-deal">${cardVisual(role, show, false)}</div>`;
+        })
+        .join("");
+    } else {
+      let proofShown = false;
+      cardHtml = cards
+        .map((c) => {
+          if (c.revealed) return `<div class="anim-reveal">${cardVisual(c.role, true, true)}</div>`;
+          const pr = pd.proofReveal;
+          const isProof =
+            !proofShown && pr && pr.player === name && c.role === pr.role;
+          if (isProof) {
+            proofShown = true;
+            return `<div class="proof-card anim-pulse">${cardVisual(c.role, true, false)}</div>`;
+          }
+          return cardVisual(c.role, showHiddenFace(game, name), false);
+        })
+        .join("");
+    }
+    const coinClass = "coins-line";
+    html += `<div class="player-card ${isYou ? "you" : ""} ${isTurn ? "their-turn" : ""} ${p.status === "eliminated" ? "eliminated" : ""} ${exchanging ? "is-exchanging" : ""}">
+      <div><strong>${escapeHtml(name)}</strong>${isYou ? " (you)" : ""}${isTurn ? ' <span class="turn-tag">turn</span>' : ""}${exchanging ? ' <span class="turn-tag">exchange</span>' : ""} ${isHost && name !== username ? playerAdminButtons(game, name, true) : ""}</div>
+      <div class="${coinClass}"><span class="coin-count">${p.coins || 0}</span> coins · ${p.status}${exchanging ? ` · ${pd.exchangePool.length} cards` : ""}</div>
       <div class="cards-row">${cardHtml || "—"}</div>
     </div>`;
   }
@@ -2213,6 +2485,7 @@ function renderTable(key, game) {
     renderTable(key, game);
   });
   document.getElementById("btnHostNewGame")?.addEventListener("click", () => hostNewGame(key));
+  document.getElementById("btnTogglePause")?.addEventListener("click", () => togglePauseGame(key));
   table.querySelectorAll("[data-kick]").forEach((b) => b.addEventListener("click", () => kickPlayer(key, b.getAttribute("data-kick"))));
   table.querySelectorAll("[data-ban]").forEach((b) => b.addEventListener("click", () => banPlayer(key, b.getAttribute("data-ban"))));
   table.querySelectorAll("[data-unban]").forEach((b) => b.addEventListener("click", () => unbanPlayer(key, b.getAttribute("data-unban"))));
@@ -2228,20 +2501,30 @@ function renderTable(key, game) {
 function renderPhaseControls(key, game, isSpectator, isDead) {
   const pd = game.phaseData || {};
   const phase = game.phase;
-  // No idle status box — turn highlight / winner line cover waiting & game over
-  if (isSpectator || phase === "gameOver") return "";
-  if (isDead) return "";
+  if (phase === "gameOver") return "";
+  if (game.paused) {
+    return `<p class="anim-fade-in"><strong>Paused</strong> — waiting for host to resume.</p>`;
+  }
+  // Spectators / dead still see a clear status of what is happening
+  if (isSpectator || isDead) {
+    const waiting = pendingResponders(pd.responses);
+    let html = `<p class="anim-fade-in">${escapeHtml(phaseStatusText(game))}</p>`;
+    if (waiting.length) html += `<p class="msg">Waiting on: ${escapeHtml(waiting.join(", "))}</p>`;
+    return html;
+  }
 
   if (phase === "action" && game.turn === username) {
     const me = game.players[username];
     const mustCoup = me.coins >= 10;
     const living = livingNames(game).filter((n) => n !== username);
-    let html = `<p>Choose a move${mustCoup ? " (you must Coup)" : ""}:</p><div class="row">`;
+    const canSteal = stealTargets(game, username).length > 0;
+    let html = `<p class="anim-fade-in">Choose a move${mustCoup ? " (you must Coup)" : ""}:</p><div class="row">`;
 
     for (const [id, def] of Object.entries(ACTIONS)) {
       let disabled = mustCoup && id !== "coup";
       if (id === "coup" && me.coins < 7) disabled = true;
       if (id === "assassinate" && me.coins < 3) disabled = true;
+      if (id === "steal" && !canSteal) disabled = true;
       if (def.needsTarget) {
         html += `<button type="button" data-pick-action="${id}" ${disabled ? "disabled" : ""}>${escapeHtml(def.label)}</button>`;
       } else {
@@ -2249,11 +2532,25 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
       }
     }
     html += `</div>`;
+    if (!canSteal && !mustCoup) {
+      html += `<p class="msg">Steal unavailable — no one has coins.</p>`;
+    }
 
     if (pendingTargetAction && ACTIONS[pendingTargetAction]?.needsTarget) {
-      html += `<div class="target-picker"><p>Choose target for ${escapeHtml(ACTIONS[pendingTargetAction].label)}:</p><div class="row">`;
-      for (const t of living) {
-        html += `<button type="button" data-action="${pendingTargetAction}" data-target="${escapeHtml(t)}">${escapeHtml(t)}</button>`;
+      html += `<div class="target-picker anim-fade-in"><p>Choose target for ${escapeHtml(actionShortLabel(pendingTargetAction))}:</p><div class="row">`;
+      if (pendingTargetAction === "steal") {
+        for (const t of living) {
+          const coins = playerCoins(game, t);
+          if (coins > 0) {
+            html += `<button type="button" data-action="steal" data-target="${escapeHtml(t)}">${escapeHtml(t)} (${coins})</button>`;
+          } else {
+            html += `<button type="button" disabled title="Can't steal from 0 coins">${escapeHtml(t)} (0)</button>`;
+          }
+        }
+      } else {
+        for (const t of living) {
+          html += `<button type="button" data-action="${pendingTargetAction}" data-target="${escapeHtml(t)}">${escapeHtml(t)}</button>`;
+        }
       }
       html += `<button type="button" id="btnCancelTarget">Cancel</button></div></div>`;
     }
@@ -2262,17 +2559,19 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
 
   if (phase === "challengeAction") {
     const waiting = pendingResponders(pd.responses);
-    let html = `<p>Challenge ${escapeHtml(pd.actor)}'s ${escapeHtml(ROLE_LABEL[pd.claimedRole] || "")}? (everyone at once)</p>`;
+    const act = actionShortLabel(pd.action);
+    let html = `<p class="anim-fade-in">Challenge ${escapeHtml(pd.actor)}'s <strong>${escapeHtml(act)}</strong>? (everyone at once)</p>`;
     html += `<p class="msg">Waiting: ${waiting.length ? escapeHtml(waiting.join(", ")) : "done"}</p>`;
     if (pd.responses && username in pd.responses && pd.responses[username] === "pending") {
-      html += `<div class="row"><button type="button" data-chal-action="1">Challenge</button><button type="button" data-chal-action="0">Pass</button></div>`;
+      html += `<div class="row"><button type="button" data-chal-action="1">Challenge ${escapeHtml(act)}</button><button type="button" data-chal-action="0">Pass</button></div>`;
     }
     return html;
   }
 
   if (phase === "block") {
     const waiting = pendingResponders(pd.responses);
-    let html = `<p>Block ${escapeHtml(ACTIONS[pd.action]?.label || pd.action)}? (everyone eligible at once)</p>`;
+    const act = actionShortLabel(pd.action);
+    let html = `<p class="anim-fade-in">Block <strong>${escapeHtml(act)}</strong> by ${escapeHtml(pd.actor)}?</p>`;
     html += `<p class="msg">Waiting: ${waiting.length ? escapeHtml(waiting.join(", ")) : "done"}</p>`;
     if (pd.responses && username in pd.responses && pd.responses[username] === "pending") {
       html += `<div class="row">`;
@@ -2289,37 +2588,50 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
 
   if (phase === "challengeBlock") {
     const waiting = pendingResponders(pd.responses);
-    let html = `<p>Challenge ${escapeHtml(pd.blocker)}'s ${escapeHtml(ROLE_LABEL[pd.blockRole] || "")} block?</p>`;
+    const act = actionShortLabel(pd.action);
+    let html = `<p class="anim-fade-in">Challenge ${escapeHtml(pd.blocker)}'s block of <strong>${escapeHtml(act)}</strong>?</p>`;
     html += `<p class="msg">Waiting: ${waiting.length ? escapeHtml(waiting.join(", ")) : "done"}</p>`;
     if (pd.responses && username in pd.responses && pd.responses[username] === "pending") {
-      html += `<div class="row"><button type="button" data-chal-block="1">Challenge</button><button type="button" data-chal-block="0">Pass</button></div>`;
+      html += `<div class="row"><button type="button" data-chal-block="1">Challenge block</button><button type="button" data-chal-block="0">Pass</button></div>`;
     }
     return html;
   }
 
   if (phase === "loseInfluence" && pd.pendingLosePlayer === username) {
     const cards = normalizeCards(game.players[username].cards);
-    let html = `<p>Choose an influence to lose:</p><div class="row">`;
+    let html = `<p class="anim-fade-in">Choose an influence to lose:</p><div class="row">`;
     cards.forEach((c, i) => {
       if (!c.revealed) html += `<button type="button" data-lose="${i}">Lose ${escapeHtml(ROLE_LABEL[c.role])}</button>`;
     });
     return html + `</div>`;
   }
-  if (phase === "loseInfluence") return "";
+  if (phase === "loseInfluence") {
+    return `<p class="anim-fade-in">${escapeHtml(pd.pendingLosePlayer || "Someone")} is choosing an influence to lose…</p>`;
+  }
 
   if (phase === "exchange" && pd.actor === username) {
     const pool = pd.exchangePool || [];
     const keep = pd.exchangeKeepCount || 0;
-    let html = `<p>Pick ${keep} card(s) to keep:</p><div id="exchangePool" class="cards-row" style="flex-wrap:wrap">`;
+    const handCount = keep;
+    let html = `<p class="anim-fade-in">You drew up to <strong>${pool.length}</strong> cards — pick <strong>${keep}</strong> to keep (return the rest):</p>`;
+    html += `<div id="exchangePool" class="exchange-pool">`;
     pool.forEach((role, i) => {
-      html += `<label style="display:flex;flex-direction:column;align-items:center;gap:4px"><input type="checkbox" data-ex="${i}">${
-        userPrefs.showCardArt && ROLE_IMAGE[role]
-          ? `<img class="card-art" src="${ROLE_IMAGE[role]}" alt="">`
-          : `<span class="card-slot">${escapeHtml(ROLE_LABEL[role])}</span>`
-      }</label>`;
+      const fromHand = i < handCount;
+      html += `<button type="button" class="exchange-pick anim-deal" data-ex-toggle="${i}" aria-pressed="false">
+        <span class="ex-tag">${fromHand ? "hand" : "court"}</span>
+        ${
+          userPrefs.showCardArt && ROLE_IMAGE[role]
+            ? `<img class="card-art" src="${ROLE_IMAGE[role]}" alt="${escapeHtml(ROLE_LABEL[role])}">`
+            : `<span class="card-slot">${escapeHtml(ROLE_LABEL[role])}</span>`
+        }
+      </button>`;
     });
-    html += `</div><div class="row"><button type="button" id="btnConfirmExchange">Confirm exchange</button></div>`;
+    html += `</div><p class="msg" id="exchangePickMsg">Selected 0 / ${keep}</p>`;
+    html += `<div class="row"><button type="button" id="btnConfirmExchange">Confirm exchange</button></div>`;
     return html;
+  }
+  if (phase === "exchange") {
+    return `<p class="anim-fade-in">${escapeHtml(pd.actor)} is exchanging — holding ${(pd.exchangePool || []).length} cards, keeping ${pd.exchangeKeepCount || 2}.</p>`;
   }
   return "";
 }
@@ -2356,13 +2668,30 @@ function wirePhaseButtons(key, game) {
   document.querySelectorAll("[data-lose]").forEach((btn) => {
     btn.addEventListener("click", () => chooseLoseCard(key, Number(btn.getAttribute("data-lose"))));
   });
+  const exchangePicks = new Set();
+  const keepNeeded = game.phaseData?.exchangeKeepCount || 0;
+  const updateExchangeMsg = () => {
+    const msg = document.getElementById("exchangePickMsg");
+    if (msg) msg.textContent = `Selected ${exchangePicks.size} / ${keepNeeded}`;
+    document.querySelectorAll("[data-ex-toggle]").forEach((btn) => {
+      const i = Number(btn.getAttribute("data-ex-toggle"));
+      const on = exchangePicks.has(i);
+      btn.classList.toggle("is-selected", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  };
+  document.querySelectorAll("[data-ex-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const i = Number(btn.getAttribute("data-ex-toggle"));
+      if (exchangePicks.has(i)) exchangePicks.delete(i);
+      else if (exchangePicks.size < keepNeeded) exchangePicks.add(i);
+      updateExchangeMsg();
+    });
+  });
   document.getElementById("btnConfirmExchange")?.addEventListener("click", () => {
-    const indexes = [...document.querySelectorAll("#exchangePool input[type=checkbox]:checked")].map((b) =>
-      Number(b.getAttribute("data-ex"))
-    );
-    const keep = game.phaseData?.exchangeKeepCount || 0;
-    if (indexes.length !== keep) {
-      alert(`Select exactly ${keep} card(s).`);
+    const indexes = [...exchangePicks];
+    if (indexes.length !== keepNeeded) {
+      alert(`Select exactly ${keepNeeded} card(s).`);
       return;
     }
     confirmExchange(key, indexes);
@@ -2497,10 +2826,16 @@ try {
   applyTheme();
   bindUI();
   timerInterval = setInterval(tickTimers, 500);
+  window.addEventListener("pagehide", leaveGameOnClose);
+  window.addEventListener("beforeunload", leaveGameOnClose);
 
   if (typeof firebase === "undefined" || !dataBase) {
     console.error("Firebase failed to load");
   } else {
+    dataBase.ref(".info/serverTimeOffset").on("value", (snap) => {
+      serverTimeOffset = Number(snap.val()) || 0;
+    });
+
     const refreshFromFirebase = () => {
       try {
         const settingsEl = document.getElementById("settingsModal");
@@ -2523,6 +2858,12 @@ try {
         prevStarted[key] = !!(g && g.started);
       }
       refreshFromFirebase();
+    });
+
+    dataBase.ref("presence").on("value", (snapshot) => {
+      presenceData = snapshot.exists() ? snapshot.val() : {};
+      const key = myMembershipKey();
+      if (key && gamesData[key]) maybeForceLeaveDisconnected(key, gamesData[key]);
     });
 
     // Chat-only updates: refresh messages without wiping the whole table

@@ -1008,9 +1008,19 @@ async function spectateGame(gameKey) {
     if (isBanned(g, username)) return;
     normalizeGameArrays(g);
 
-    // Left mid-game: allow coming back as a spectator
+    // Left mid-game: come back watching — keep revealed cards on the table
     if (g.players?.[username]?.exited) {
       g.players[username].exited = false;
+      const hadSeat = (g.seatOrder || []).includes(username);
+      const hasCards = normalizeCards(g.players[username].cards).length > 0;
+      if (g.started && (hadSeat || hasCards || g.leftMidGame?.[username])) {
+        // Stay eliminated / seated so the corpse stays visible (same as leave)
+        if (g.players[username].status === "spectating") {
+          g.players[username].status = "eliminated";
+        }
+        pushLog(g, `${username} is spectating.`);
+        return g;
+      }
       g.players[username].status = "spectating";
       g.players[username].coins = 0;
       g.seatOrder = (g.seatOrder || []).filter((n) => n !== username);
@@ -1025,9 +1035,18 @@ async function spectateGame(gameKey) {
       return g;
     }
 
+    // Mid-game forfeit to watch: flip cards and keep them on the table (like leave)
     if (g.started && g.players[username].status === "alive") {
-      // Mid-game "spectate" not allowed as escape — use leave
-      return;
+      revealAllAndEliminate(g, username, `${username} is spectating and is out.`);
+      if (!g.leftMidGame) g.leftMidGame = {};
+      g.leftMidGame[username] = true;
+      ensureValidHost(g);
+      if (g.turn === username) {
+        if (!checkWinner(g)) advanceTurn(g);
+      } else {
+        checkWinner(g);
+      }
+      return g;
     }
 
     const otherActive = eligibleHostNames(g).filter((n) => n !== username);
@@ -1636,7 +1655,8 @@ async function respondChallengeBlock(gameKey, challenge) {
     const blocker = pd.blocker;
     const role = pd.blockRole;
     const actLabel = actionShortLabel(pd.action);
-    pushLog(game, `${username} challenges ${blocker}'s block of ${actLabel}!`, true);
+    const roleLabel = ROLE_LABEL[role] || role;
+    pushLog(game, `${username} challenges ${blocker}'s ${roleLabel} block of ${actLabel}!`, true);
     if (hasHiddenRole(game.players[blocker], role)) {
       pushLog(game, `${blocker} proves ${ROLE_LABEL[role]} (block stands).`, true);
       pd.proofReveal = { player: blocker, role };
@@ -1925,7 +1945,8 @@ function phaseStatusText(game) {
     return `Block ${actionShortLabel(pd.action)} by ${pd.actor}?`;
   }
   if (game.phase === "challengeBlock") {
-    return `${pd.blocker} blocked ${actionShortLabel(pd.action)} — challenge the block?`;
+    const role = pd.blockRole ? ROLE_LABEL[pd.blockRole] || pd.blockRole : "a card";
+    return `${pd.blocker} blocks with ${role} — challenge the block?`;
   }
   if (game.phase === "loseInfluence") {
     return `${pd.pendingLosePlayer} must lose an influence`;
@@ -2464,18 +2485,20 @@ function renderTable(key, game) {
   if (canPeekOthers(game)) {
     html += `<label class="check"><input type="checkbox" id="togglePeek" ${peekOthers ? "checked" : ""}> Show other players' cards</label>`;
   }
-  if (me && me.status === "alive" && !me.exited) {
-    html += `<label class="check"><input type="checkbox" id="toggleHideOwn" ${hideOwnLiveCards ? "checked" : ""}> Hide my live cards</label>`;
-  }
 
   if (game.phase === "gameOver") {
     html += `<p class="winner${showWinnerAnim || firstPaint ? " anim-fade-in" : ""}">${escapeHtml(pd.winner || "Nobody")} wins!</p>`;
     if (isHost) html += `<div class="row"><button type="button" id="btnHostNewGame">Start new game</button></div>`;
   }
 
+  const phaseHtml = renderPhaseControls(key, game, isSpectator, isDead, { animate: phaseChanged });
+  if (phaseHtml) html += `<div class="phase-box${phaseChanged ? " is-entering" : ""}">${phaseHtml}</div>`;
+  if (!isSpectator && !isDead && !(me && me.exited)) html += renderAutoPassBox(game);
+
   html += `<div class="player-row">`;
   const order = Array.isArray(game.seatOrder) ? game.seatOrder : Object.values(game.seatOrder || {});
   const exchangingNow = game.phase === "exchange" && Array.isArray(pd.exchangePool);
+  const canToggleHideOwn = !!(me && me.status === "alive" && !me.exited);
   for (const name of order) {
     const p = game.players[name];
     if (!p || p.status === "spectating") continue;
@@ -2521,7 +2544,13 @@ function renderTable(key, game) {
             proofShown = true;
             return `<div class="proof-card${proofChanged ? " anim-pulse" : " is-proof"}">${cardVisual(c.role, true, false)}</div>`;
           }
-          return cardVisual(c.role, showHiddenFace(game, name), false);
+          const face = cardVisual(c.role, showHiddenFace(game, name), false);
+          // Click your own live cards to hide/show them
+          if (isYou && canToggleHideOwn) {
+            const tip = hideOwnLiveCards ? "Click to show your cards" : "Click to hide your cards";
+            return `<button type="button" class="card-toggle-hide" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">${face}</button>`;
+          }
+          return face;
         })
         .join("");
     }
@@ -2572,10 +2601,6 @@ function renderTable(key, game) {
     }
   }
 
-  const phaseHtml = renderPhaseControls(key, game, isSpectator, isDead, { animate: phaseChanged });
-  if (phaseHtml) html += `<div class="phase-box${phaseChanged ? " is-entering" : ""}">${phaseHtml}</div>`;
-  if (!isSpectator && !isDead && !(me && me.exited)) html += renderAutoPassBox(game);
-
   let log = normalizeLog(game.log);
   if (userPrefs.compactLog) {
     log = log.filter((entry) => logLineImportant(entry));
@@ -2594,9 +2619,11 @@ function renderTable(key, game) {
     peekOthers = e.target.checked;
     renderTable(key, game);
   });
-  document.getElementById("toggleHideOwn")?.addEventListener("change", (e) => {
-    hideOwnLiveCards = e.target.checked;
-    renderTable(key, game);
+  table.querySelectorAll(".card-toggle-hide").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      hideOwnLiveCards = !hideOwnLiveCards;
+      renderTable(key, game);
+    });
   });
   document.getElementById("btnHostNewGame")?.addEventListener("click", () => hostNewGame(key));
   document.getElementById("btnTogglePause")?.addEventListener("click", () => togglePauseGame(key));
@@ -2709,10 +2736,11 @@ function renderPhaseControls(key, game, isSpectator, isDead, opts = {}) {
   if (phase === "challengeBlock") {
     const waiting = pendingResponders(pd.responses);
     const act = actionShortLabel(pd.action);
-    let html = `<p${pClass()}>Challenge ${escapeHtml(pd.blocker)}'s block of <strong>${escapeHtml(act)}</strong>?</p>`;
+    const role = pd.blockRole ? ROLE_LABEL[pd.blockRole] || pd.blockRole : "a card";
+    let html = `<p${pClass()}>${escapeHtml(pd.blocker)} blocks with <strong>${escapeHtml(role)}</strong> (vs ${escapeHtml(act)}) — challenge?</p>`;
     html += `<p class="msg">Waiting: ${waiting.length ? escapeHtml(waiting.join(", ")) : "done"}</p>`;
     if (pd.responses && username in pd.responses && pd.responses[username] === "pending") {
-      html += `<div class="row"><button type="button" data-chal-block="1">Challenge block</button><button type="button" data-chal-block="0">Pass</button></div>`;
+      html += `<div class="row"><button type="button" data-chal-block="1">Challenge ${escapeHtml(role)}</button><button type="button" data-chal-block="0">Pass</button></div>`;
     }
     return html;
   }

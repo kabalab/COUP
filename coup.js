@@ -91,6 +91,32 @@ let presenceGameKey = null;
 let seenPresent = {};
 let disconnectTimers = {};
 let leaveOnCloseBusy = false;
+/** Only replay enter animations when game state actually changes (not local toggles). */
+let uiMem = {
+  roomKey: null,
+  primed: false,
+  phaseSig: "",
+  turn: "",
+  proofSig: "",
+  revealedIds: new Set(),
+  coinMap: {}
+};
+
+function resetUiMem(roomKey) {
+  uiMem = {
+    roomKey: roomKey || null,
+    primed: false,
+    phaseSig: "",
+    turn: "",
+    proofSig: "",
+    revealedIds: new Set(),
+    coinMap: {}
+  };
+}
+
+function ensureUiMem(roomKey) {
+  if (uiMem.roomKey !== roomKey) resetUiMem(roomKey);
+}
 
 // -----------------------------------------------------------------------------
 // Prefs
@@ -575,21 +601,15 @@ function normalizeGameArrays(game) {
   ensureValidHost(game);
 }
 
-/** Move pending bans into real bans and remove those players (after game ends). */
+/** Move pending bans into real bans after game ends. Players stay until rematch so host can Unban. */
 function applyPendingBans(game) {
   if (!game.pendingBans) return;
   if (!game.banned) game.banned = {};
   for (const name of Object.keys(game.pendingBans)) {
     game.banned[name] = true;
-    pushLog(game, `${name}'s ban takes effect.`);
-    if (game.players && game.players[name]) {
-      delete game.players[name];
-    }
+    pushLog(game, `${name}'s ban takes effect (removed when a new game starts — host can still Unban).`);
   }
   game.pendingBans = {};
-  game.seatOrder = (Array.isArray(game.seatOrder) ? game.seatOrder : Object.values(game.seatOrder || {})).filter(
-    (n) => game.players && game.players[n]
-  );
   ensureValidHost(game);
 }
 
@@ -823,12 +843,13 @@ async function leaveGameEntirely(gameKey) {
       const status = g.players[username].status;
       const inProgress = !!g.started && g.phase !== "gameOver";
 
-      // Alive mid-game: forfeit, flip cards, mark exited (stay as corpse for others)
+      // Alive mid-game: forfeit, flip cards, mark exited (cards stay on the table)
       if (inProgress && status === "alive") {
         revealAllAndEliminate(g, username, `${username} left and is out.`);
         if (!g.leftMidGame) g.leftMidGame = {};
         g.leftMidGame[username] = true;
         g.players[username].exited = true;
+        ensureValidHost(g);
         if (g.turn === username) {
           if (!checkWinner(g)) advanceTurn(g);
         } else {
@@ -838,11 +859,12 @@ async function leaveGameEntirely(gameKey) {
         return g;
       }
 
-      // Eliminated / spectating mid-game: mark exited or remove
+      // Eliminated mid-game: keep corpse + revealed cards on the table
       if (inProgress && status === "eliminated") {
         g.players[username].exited = true;
         if (!g.leftMidGame) g.leftMidGame = {};
         g.leftMidGame[username] = true;
+        ensureValidHost(g);
         pushLog(g, `${username} left the table.`, true);
         if (!hasActiveMembers(g)) return null;
         return g;
@@ -852,7 +874,16 @@ async function leaveGameEntirely(gameKey) {
         return removePlayerFromGame(g, username, `${username} left the game.`);
       }
 
-      // Waiting room / game over: fully remove
+      // Game over: leave the room but keep your cards visible for everyone else
+      if (g.started && g.phase === "gameOver") {
+        g.players[username].exited = true;
+        ensureValidHost(g);
+        pushLog(g, `${username} left the table.`, true);
+        if (!hasActiveMembers(g)) return null;
+        return g;
+      }
+
+      // Waiting room: fully remove
       return removePlayerFromGame(g, username, `${username} left the game.`);
     });
 
@@ -867,9 +898,18 @@ async function leaveGameEntirely(gameKey) {
         const g = gamesData[gameKey];
         const inProgress = g && g.started && g.phase !== "gameOver";
         const status = snap.val().status;
-        if (inProgress && (status === "alive" || status === "eliminated")) {
+        const gameOver = g && g.started && g.phase === "gameOver";
+        if ((inProgress && (status === "alive" || status === "eliminated")) || gameOver) {
           await dataBase.ref(`game/${gameKey}/players/${username}/exited`).set(true);
-          await dataBase.ref(`game/${gameKey}/leftMidGame/${username}`).set(true);
+          if (inProgress) await dataBase.ref(`game/${gameKey}/leftMidGame/${username}`).set(true);
+          await dataBase.ref(`game/${gameKey}`).transaction((game) => {
+            if (!game?.players?.[username]) return;
+            normalizeGameArrays(game);
+            game.players[username].exited = true;
+            ensureValidHost(game);
+            if (!hasActiveMembers(game)) return null;
+            return game;
+          });
         } else {
           await dataBase.ref(`game/${gameKey}/players/${username}`).remove();
           const cleanup = await dataBase.ref(`game/${gameKey}`).transaction((game) => {
@@ -1054,6 +1094,10 @@ async function banPlayer(gameKey, target) {
     g.banned[target] = true;
     if (g.pendingBans) delete g.pendingBans[target];
     pushLog(g, `${target} was banned.`);
+
+    // Game over: keep them at the table so host can Unban before rematch
+    if (g.started && g.phase === "gameOver") return g;
+
     return removePlayerFromGame(g, target, `${target} was banned and removed.`);
   });
   if (result && result.committed && result.snapshot && !result.snapshot.exists()) {
@@ -1929,6 +1973,7 @@ async function forceLeaveDisconnectedPlayer(gameKey, target) {
       if (!g.leftMidGame) g.leftMidGame = {};
       g.leftMidGame[target] = true;
       g.players[target].exited = true;
+      ensureValidHost(g);
       if (g.turn === target) {
         if (!checkWinner(g)) advanceTurn(g);
       } else {
@@ -1941,6 +1986,7 @@ async function forceLeaveDisconnectedPlayer(gameKey, target) {
       g.players[target].exited = true;
       if (!g.leftMidGame) g.leftMidGame = {};
       g.leftMidGame[target] = true;
+      ensureValidHost(g);
       pushLog(g, `${target} disconnected.`, true);
       if (!hasActiveMembers(g)) return null;
       return g;
@@ -2057,7 +2103,10 @@ function updateShellVisibility(inRoom, started) {
 
   if (inRoom) {
     lobby.classList.add("hidden");
-    if (chat) chat.classList.remove("hidden");
+    if (chat) {
+      chat.classList.remove("hidden");
+      chat.classList.toggle("in-game", !!started);
+    }
     if (started) {
       waiting.classList.add("hidden");
       table.classList.remove("hidden");
@@ -2068,7 +2117,10 @@ function updateShellVisibility(inRoom, started) {
   } else {
     waiting.classList.add("hidden");
     table.classList.add("hidden");
-    if (chat) chat.classList.add("hidden");
+    if (chat) {
+      chat.classList.add("hidden");
+      chat.classList.remove("in-game");
+    }
     if (loggedIn) lobby.classList.remove("hidden");
     else lobby.classList.add("hidden");
   }
@@ -2080,6 +2132,7 @@ function renderAll(opts = {}) {
   if (key !== lastRoomKey) {
     if (lastRoomKey) resetSessionAuto();
     lastRoomKey = key;
+    resetUiMem(key);
     chatDraft = "";
     const input = document.getElementById("chatInput");
     if (input) input.value = "";
@@ -2209,10 +2262,18 @@ function playerAdminButtons(game, name, isHost) {
   // Mid-game: only queue-ban (takes effect when game ends). No kick / force spectate.
   if (game.started && game.phase !== "gameOver") {
     const pending = game.pendingBans && game.pendingBans[name];
-    if (pending) return ` <span class="msg">(ban after game)</span>`;
+    if (pending) {
+      return ` <span class="msg">(ban after game)</span> <button type="button" data-unban="${escapeHtml(name)}">Undo ban</button>`;
+    }
     return ` <button type="button" data-ban="${escapeHtml(name)}">Ban after game</button>`;
   }
-  if (game.started) return ""; // game over: use waiting-room tools after rematch
+  // Game over: ban stays undoable until rematch removes them
+  if (game.started && game.phase === "gameOver") {
+    if (game.banned && game.banned[name]) {
+      return ` <span class="msg">(banned)</span> <button type="button" data-unban="${escapeHtml(name)}">Unban</button>`;
+    }
+    return ` <button type="button" data-ban="${escapeHtml(name)}">Ban</button>`;
+  }
   const p = game.players[name];
   const alreadySpec = p && p.status === "spectating";
   return `
@@ -2254,7 +2315,7 @@ function renderWaitingRoom(key, game) {
               ? ` · Pending: ${pending
                   .map(
                     (n) =>
-                      `${escapeHtml(n)} <button type="button" data-unban="${escapeHtml(n)}">Cancel</button>`
+                      `${escapeHtml(n)} <button type="button" data-unban="${escapeHtml(n)}">Undo</button>`
                   )
                   .join(", ")}`
               : ""
@@ -2348,38 +2409,73 @@ function wireAutoPass() {
 function renderTable(key, game) {
   const table = document.getElementById("table");
   const me = game.players[username];
-  const isSpectator = !me || me.status === "spectating";
+  const isSpectator = !me || me.status === "spectating" || !!(me && me.exited);
   const isDead = me && me.status === "eliminated";
   const pd = game.phaseData || {};
   const isHost = game.host === username;
   const s = gameSettings(game);
   const statusText = phaseStatusText(game);
 
+  ensureUiMem(key);
+  const firstPaint = !uiMem.primed;
+  const phaseSig = [
+    game.phase,
+    game.paused ? 1 : 0,
+    statusText,
+    pd.actor || "",
+    pd.action || "",
+    pd.blocker || "",
+    pd.pendingLosePlayer || "",
+    pd.target || ""
+  ].join("|");
+  const phaseChanged = !firstPaint && phaseSig !== uiMem.phaseSig;
+  const turnChanged = !firstPaint && game.turn && game.turn !== uiMem.turn;
+  const proofSig = pd.proofReveal?.player
+    ? `${pd.proofReveal.player}:${pd.proofReveal.role}`
+    : "";
+  const proofChanged = !firstPaint && proofSig && proofSig !== uiMem.proofSig;
+  const showWinnerAnim = game.phase === "gameOver" && phaseChanged;
+
+  if (firstPaint) {
+    const orderSeed = Array.isArray(game.seatOrder) ? game.seatOrder : Object.values(game.seatOrder || {});
+    for (const name of orderSeed) {
+      const p = game.players[name];
+      if (!p) continue;
+      normalizeCards(p.cards).forEach((c, i) => {
+        if (c.revealed) uiMem.revealedIds.add(`${name}:${i}:${c.role}`);
+      });
+      uiMem.coinMap[name] = Number(p.coins) || 0;
+    }
+    uiMem.primed = true;
+  }
+
   let html = `<h2>${escapeHtml(game.name)}</h2>`;
-  html += `<div class="phase-banner ${game.paused ? "is-paused" : ""} anim-fade-in">${escapeHtml(statusText)}</div>`;
-  html += `<div>Turn: <strong>${escapeHtml(game.turn || "")}</strong></div>`;
+  html += `<div class="phase-banner ${game.paused ? "is-paused" : ""}${phaseChanged ? " anim-banner-flash" : ""}">${escapeHtml(statusText)}</div>`;
+  html += `<div class="turn-line${turnChanged ? " anim-turn-swap" : ""}">Turn: <strong>${escapeHtml(game.turn || "")}</strong></div>`;
   html += `<div id="turnTimerDisplay" class="timer"></div>`;
   if (isHost && game.phase !== "gameOver") {
     html += `<div class="row"><button type="button" id="btnTogglePause">${game.paused ? "Resume game" : "Pause game"}</button></div>`;
   }
   if (pd.proofReveal && pd.proofReveal.player) {
-    html += `<div class="proof-banner anim-pulse">Proof: ${escapeHtml(pd.proofReveal.player)} shows ${escapeHtml(ROLE_LABEL[pd.proofReveal.role] || pd.proofReveal.role)}</div>`;
+    const proofAnim = proofChanged ? " anim-banner-flash anim-pulse" : "";
+    html += `<div class="proof-banner${proofAnim}">Proof: ${escapeHtml(pd.proofReveal.player)} shows ${escapeHtml(ROLE_LABEL[pd.proofReveal.role] || pd.proofReveal.role)}</div>`;
   }
 
   if (canPeekOthers(game)) {
     html += `<label class="check"><input type="checkbox" id="togglePeek" ${peekOthers ? "checked" : ""}> Show other players' cards</label>`;
   }
-  if (me && me.status === "alive") {
+  if (me && me.status === "alive" && !me.exited) {
     html += `<label class="check"><input type="checkbox" id="toggleHideOwn" ${hideOwnLiveCards ? "checked" : ""}> Hide my live cards</label>`;
   }
 
   if (game.phase === "gameOver") {
-    html += `<p class="winner anim-fade-in">${escapeHtml(pd.winner || "Nobody")} wins!</p>`;
+    html += `<p class="winner${showWinnerAnim || firstPaint ? " anim-fade-in" : ""}">${escapeHtml(pd.winner || "Nobody")} wins!</p>`;
     if (isHost) html += `<div class="row"><button type="button" id="btnHostNewGame">Start new game</button></div>`;
   }
 
   html += `<div class="player-row">`;
   const order = Array.isArray(game.seatOrder) ? game.seatOrder : Object.values(game.seatOrder || {});
+  const exchangingNow = game.phase === "exchange" && Array.isArray(pd.exchangePool);
   for (const name of order) {
     const p = game.players[name];
     if (!p || p.status === "spectating") continue;
@@ -2389,41 +2485,59 @@ function renderTable(key, game) {
       game.phase !== "gameOver" &&
       !game.paused &&
       p.status === "alive" &&
+      !p.exited &&
       name === game.turn;
-    const exchanging = game.phase === "exchange" && pd.actor === name && Array.isArray(pd.exchangePool);
+    const exchanging = exchangingNow && pd.actor === name;
+    const isTarget = !!(pd.target && pd.target === name && game.phase !== "action" && game.phase !== "gameOver");
+    const prevCoins = uiMem.coinMap[name];
+    const coins = Number(p.coins) || 0;
+    const coinDelta = !firstPaint && prevCoins != null && prevCoins !== coins;
+    const coinAnim = coinDelta ? (coins > prevCoins ? " anim-coin-up" : " anim-coin-down") : "";
+    uiMem.coinMap[name] = coins;
+
     let cardHtml = "";
     if (exchanging) {
       // Show the full 4-card (or 3) court pool while exchanging
       cardHtml = pd.exchangePool
-        .map((role) => {
+        .map((role, idx) => {
           const show = name === username || showHiddenFace(game, name) || (canPeekOthers(game) && peekOthers);
-          return `<div class="exchange-card-wrap anim-deal">${cardVisual(role, show, false)}</div>`;
+          return `<div class="exchange-card-wrap${phaseChanged ? " anim-deal" : ""}" style="animation-delay:${idx * 0.05}s">${cardVisual(role, show, false)}</div>`;
         })
         .join("");
     } else {
       let proofShown = false;
       cardHtml = cards
-        .map((c) => {
-          if (c.revealed) return `<div class="anim-reveal">${cardVisual(c.role, true, true)}</div>`;
+        .map((c, i) => {
+          const rid = `${name}:${i}:${c.role}`;
+          if (c.revealed) {
+            const isNewReveal = !uiMem.revealedIds.has(rid);
+            uiMem.revealedIds.add(rid);
+            return `<div class="${isNewReveal ? "anim-reveal" : "card-revealed-static"}">${cardVisual(c.role, true, true)}</div>`;
+          }
           const pr = pd.proofReveal;
           const isProof =
             !proofShown && pr && pr.player === name && c.role === pr.role;
           if (isProof) {
             proofShown = true;
-            return `<div class="proof-card anim-pulse">${cardVisual(c.role, true, false)}</div>`;
+            return `<div class="proof-card${proofChanged ? " anim-pulse" : " is-proof"}">${cardVisual(c.role, true, false)}</div>`;
           }
           return cardVisual(c.role, showHiddenFace(game, name), false);
         })
         .join("");
     }
-    const coinClass = "coins-line";
-    html += `<div class="player-card ${isYou ? "you" : ""} ${isTurn ? "their-turn" : ""} ${p.status === "eliminated" ? "eliminated" : ""} ${exchanging ? "is-exchanging" : ""}">
-      <div><strong>${escapeHtml(name)}</strong>${isYou ? " (you)" : ""}${isTurn ? ' <span class="turn-tag">turn</span>' : ""}${exchanging ? ' <span class="turn-tag">exchange</span>' : ""} ${isHost && name !== username ? playerAdminButtons(game, name, true) : ""}</div>
-      <div class="${coinClass}"><span class="coin-count">${p.coins || 0}</span> coins · ${p.status}${exchanging ? ` · ${pd.exchangePool.length} cards` : ""}</div>
+    const leftTag = p.exited ? ' <span class="left-tag">left</span>' : "";
+    const bannedTag = game.banned && game.banned[name] ? ' <span class="banned-tag">banned</span>' : "";
+    html += `<div class="player-card ${isYou ? "you" : ""} ${isTurn ? "their-turn" : ""} ${turnChanged && isTurn ? "turn-arrived" : ""} ${p.status === "eliminated" ? "eliminated" : ""} ${p.exited ? "has-left" : ""} ${exchanging ? "is-exchanging" : ""} ${isTarget ? "is-target" : ""}">
+      <div><strong>${escapeHtml(name)}</strong>${isYou ? " (you)" : ""}${leftTag}${bannedTag}${isTurn ? ' <span class="turn-tag">turn</span>' : ""}${exchanging ? ' <span class="turn-tag">exchange</span>' : ""}${isTarget ? ' <span class="target-tag">target</span>' : ""} ${isHost && name !== username ? playerAdminButtons(game, name, true) : ""}</div>
+      <div class="coins-line"><span class="coin-count${coinAnim}">${coins}</span> coins · ${p.status}${exchanging ? ` · ${pd.exchangePool.length} cards` : ""}</div>
       <div class="cards-row">${cardHtml || "—"}</div>
     </div>`;
   }
   html += `</div>`;
+
+  uiMem.phaseSig = phaseSig;
+  uiMem.turn = game.turn || "";
+  uiMem.proofSig = proofSig;
 
   const spec = spectators(game).filter((n) => !game.players[n].exited);
   if (spec.length) {
@@ -2451,16 +2565,16 @@ function renderTable(key, game) {
       }
       if (pending.length) {
         html += `${banned.length ? " · " : ""}Pending ban: ${pending
-          .map((n) => `${escapeHtml(n)} <button type="button" data-unban="${escapeHtml(n)}">Cancel</button>`)
+          .map((n) => `${escapeHtml(n)} <button type="button" data-unban="${escapeHtml(n)}">Undo</button>`)
           .join(", ")}`;
       }
       html += `</div>`;
     }
   }
 
-  const phaseHtml = renderPhaseControls(key, game, isSpectator, isDead);
-  if (phaseHtml) html += `<div class="phase-box">${phaseHtml}</div>`;
-  if (!isSpectator && !isDead) html += renderAutoPassBox(game);
+  const phaseHtml = renderPhaseControls(key, game, isSpectator, isDead, { animate: phaseChanged });
+  if (phaseHtml) html += `<div class="phase-box${phaseChanged ? " is-entering" : ""}">${phaseHtml}</div>`;
+  if (!isSpectator && !isDead && !(me && me.exited)) html += renderAutoPassBox(game);
 
   let log = normalizeLog(game.log);
   if (userPrefs.compactLog) {
@@ -2498,17 +2612,23 @@ function renderTable(key, game) {
   tickTimers();
 }
 
-function renderPhaseControls(key, game, isSpectator, isDead) {
+function renderPhaseControls(key, game, isSpectator, isDead, opts = {}) {
   const pd = game.phaseData || {};
   const phase = game.phase;
+  const pClass = (extra) => {
+    const parts = [];
+    if (opts.animate) parts.push("anim-fade-in");
+    if (extra) parts.push(extra);
+    return parts.length ? ` class="${parts.join(" ")}"` : "";
+  };
   if (phase === "gameOver") return "";
   if (game.paused) {
-    return `<p class="anim-fade-in"><strong>Paused</strong> — waiting for host to resume.</p>`;
+    return `<p${pClass()}><strong>Paused</strong> — waiting for host to resume.</p>`;
   }
   // Spectators / dead still see a clear status of what is happening
   if (isSpectator || isDead) {
     const waiting = pendingResponders(pd.responses);
-    let html = `<p class="anim-fade-in">${escapeHtml(phaseStatusText(game))}</p>`;
+    let html = `<p${pClass()}>${escapeHtml(phaseStatusText(game))}</p>`;
     if (waiting.length) html += `<p class="msg">Waiting on: ${escapeHtml(waiting.join(", "))}</p>`;
     return html;
   }
@@ -2518,7 +2638,7 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
     const mustCoup = me.coins >= 10;
     const living = livingNames(game).filter((n) => n !== username);
     const canSteal = stealTargets(game, username).length > 0;
-    let html = `<p class="anim-fade-in">Choose a move${mustCoup ? " (you must Coup)" : ""}:</p><div class="row">`;
+    let html = `<p${pClass()}>Choose a move${mustCoup ? " (you must Coup)" : ""}:</p><div class="row">`;
 
     for (const [id, def] of Object.entries(ACTIONS)) {
       let disabled = mustCoup && id !== "coup";
@@ -2537,7 +2657,7 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
     }
 
     if (pendingTargetAction && ACTIONS[pendingTargetAction]?.needsTarget) {
-      html += `<div class="target-picker anim-fade-in"><p>Choose target for ${escapeHtml(actionShortLabel(pendingTargetAction))}:</p><div class="row">`;
+      html += `<div class="target-picker"><p>Choose target for ${escapeHtml(actionShortLabel(pendingTargetAction))}:</p><div class="row">`;
       if (pendingTargetAction === "steal") {
         for (const t of living) {
           const coins = playerCoins(game, t);
@@ -2560,7 +2680,7 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
   if (phase === "challengeAction") {
     const waiting = pendingResponders(pd.responses);
     const act = actionShortLabel(pd.action);
-    let html = `<p class="anim-fade-in">Challenge ${escapeHtml(pd.actor)}'s <strong>${escapeHtml(act)}</strong>? (everyone at once)</p>`;
+    let html = `<p${pClass()}>Challenge ${escapeHtml(pd.actor)}'s <strong>${escapeHtml(act)}</strong>? (everyone at once)</p>`;
     html += `<p class="msg">Waiting: ${waiting.length ? escapeHtml(waiting.join(", ")) : "done"}</p>`;
     if (pd.responses && username in pd.responses && pd.responses[username] === "pending") {
       html += `<div class="row"><button type="button" data-chal-action="1">Challenge ${escapeHtml(act)}</button><button type="button" data-chal-action="0">Pass</button></div>`;
@@ -2571,7 +2691,7 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
   if (phase === "block") {
     const waiting = pendingResponders(pd.responses);
     const act = actionShortLabel(pd.action);
-    let html = `<p class="anim-fade-in">Block <strong>${escapeHtml(act)}</strong> by ${escapeHtml(pd.actor)}?</p>`;
+    let html = `<p${pClass()}>Block <strong>${escapeHtml(act)}</strong> by ${escapeHtml(pd.actor)}?</p>`;
     html += `<p class="msg">Waiting: ${waiting.length ? escapeHtml(waiting.join(", ")) : "done"}</p>`;
     if (pd.responses && username in pd.responses && pd.responses[username] === "pending") {
       html += `<div class="row">`;
@@ -2589,7 +2709,7 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
   if (phase === "challengeBlock") {
     const waiting = pendingResponders(pd.responses);
     const act = actionShortLabel(pd.action);
-    let html = `<p class="anim-fade-in">Challenge ${escapeHtml(pd.blocker)}'s block of <strong>${escapeHtml(act)}</strong>?</p>`;
+    let html = `<p${pClass()}>Challenge ${escapeHtml(pd.blocker)}'s block of <strong>${escapeHtml(act)}</strong>?</p>`;
     html += `<p class="msg">Waiting: ${waiting.length ? escapeHtml(waiting.join(", ")) : "done"}</p>`;
     if (pd.responses && username in pd.responses && pd.responses[username] === "pending") {
       html += `<div class="row"><button type="button" data-chal-block="1">Challenge block</button><button type="button" data-chal-block="0">Pass</button></div>`;
@@ -2599,25 +2719,26 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
 
   if (phase === "loseInfluence" && pd.pendingLosePlayer === username) {
     const cards = normalizeCards(game.players[username].cards);
-    let html = `<p class="anim-fade-in">Choose an influence to lose:</p><div class="row">`;
+    let html = `<p${pClass()}>Choose an influence to lose:</p><div class="row">`;
     cards.forEach((c, i) => {
       if (!c.revealed) html += `<button type="button" data-lose="${i}">Lose ${escapeHtml(ROLE_LABEL[c.role])}</button>`;
     });
     return html + `</div>`;
   }
   if (phase === "loseInfluence") {
-    return `<p class="anim-fade-in">${escapeHtml(pd.pendingLosePlayer || "Someone")} is choosing an influence to lose…</p>`;
+    return `<p${pClass()}>${escapeHtml(pd.pendingLosePlayer || "Someone")} is choosing an influence to lose…</p>`;
   }
 
   if (phase === "exchange" && pd.actor === username) {
     const pool = pd.exchangePool || [];
     const keep = pd.exchangeKeepCount || 0;
     const handCount = keep;
-    let html = `<p class="anim-fade-in">You drew up to <strong>${pool.length}</strong> cards — pick <strong>${keep}</strong> to keep (return the rest):</p>`;
+    const deal = opts.animate ? " anim-deal" : "";
+    let html = `<p${pClass()}>You drew up to <strong>${pool.length}</strong> cards — pick <strong>${keep}</strong> to keep (return the rest):</p>`;
     html += `<div id="exchangePool" class="exchange-pool">`;
     pool.forEach((role, i) => {
       const fromHand = i < handCount;
-      html += `<button type="button" class="exchange-pick anim-deal" data-ex-toggle="${i}" aria-pressed="false">
+      html += `<button type="button" class="exchange-pick${deal}" data-ex-toggle="${i}" aria-pressed="false" style="${opts.animate ? `animation-delay:${i * 0.05}s` : ""}">
         <span class="ex-tag">${fromHand ? "hand" : "court"}</span>
         ${
           userPrefs.showCardArt && ROLE_IMAGE[role]
@@ -2631,7 +2752,7 @@ function renderPhaseControls(key, game, isSpectator, isDead) {
     return html;
   }
   if (phase === "exchange") {
-    return `<p class="anim-fade-in">${escapeHtml(pd.actor)} is exchanging — holding ${(pd.exchangePool || []).length} cards, keeping ${pd.exchangeKeepCount || 2}.</p>`;
+    return `<p${pClass()}>${escapeHtml(pd.actor)} is exchanging — holding ${(pd.exchangePool || []).length} cards, keeping ${pd.exchangeKeepCount || 2}.</p>`;
   }
   return "";
 }

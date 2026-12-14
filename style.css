@@ -85,12 +85,14 @@ body {
     box-sizing: border-box;
 }
 
-#tablePanel {
+#tablePanel,
+#chatPanel.in-game {
     width: min(1200px, 100%);
 }
 
 @media (min-width: 1400px) {
-    #tablePanel {
+    #tablePanel,
+    #chatPanel.in-game {
         width: min(1400px, 100%);
     }
     :root {
@@ -100,7 +102,8 @@ body {
 }
 
 @media (min-width: 1800px) {
-    #tablePanel {
+    #tablePanel,
+    #chatPanel.in-game {
         width: min(1600px, 100%);
     }
     :root {
@@ -298,6 +301,10 @@ button:disabled {
     margin-top: 8px;
 }
 
+#chatPanel.in-game .chat-messages {
+    max-height: min(280px, 32vh);
+}
+
 .log.compact {
     max-height: 80px;
     font-size: 0.75rem;
@@ -472,7 +479,8 @@ body.cards-text-only .card-hidden {
     background: var(--panel-3);
 }
 
-.proof-card {
+.proof-card,
+.proof-card.is-proof {
     outline: 2px solid var(--ok);
     border-radius: 2px;
 }
@@ -517,13 +525,51 @@ body.cards-text-only .card-hidden {
     display: inline-flex;
 }
 
-.phase-box {
+.phase-box.is-entering {
     animation: phase-in 0.28s ease-out;
 }
 
 .coin-count {
     font-variant-numeric: tabular-nums;
     font-weight: bold;
+    display: inline-block;
+}
+
+.player-card.is-target {
+    box-shadow: 0 0 0 3px var(--danger), 0 0 12px rgba(204, 102, 102, 0.35);
+}
+
+.player-card.turn-arrived {
+    animation: turn-arrive 0.55s ease-out;
+}
+
+.player-card.has-left {
+    opacity: 0.55;
+    border-style: dashed;
+}
+
+.left-tag,
+.banned-tag,
+.target-tag {
+    font-size: 0.75rem;
+    font-weight: normal;
+    margin-left: 4px;
+}
+
+.left-tag {
+    color: var(--muted);
+}
+
+.banned-tag {
+    color: var(--danger);
+}
+
+.target-tag {
+    color: var(--danger);
+}
+
+.turn-line.anim-turn-swap strong {
+    animation: turn-name-pop 0.45s ease-out;
 }
 
 @keyframes turn-pulse {
@@ -561,6 +607,44 @@ body.cards-text-only .card-hidden {
     50% { opacity: 0.72; }
 }
 
+@keyframes banner-flash {
+    0% { background: #4a3a10; transform: translateY(-4px); }
+    40% { background: #5c4a18; }
+    100% { background: var(--panel-3); transform: translateY(0); }
+}
+
+body.theme-light .phase-banner.anim-banner-flash {
+    animation-name: banner-flash-light;
+}
+
+@keyframes banner-flash-light {
+    0% { background: #f0e0b0; transform: translateY(-4px); }
+    100% { background: var(--panel-3); transform: translateY(0); }
+}
+
+@keyframes turn-arrive {
+    0% { transform: scale(0.97); }
+    50% { transform: scale(1.03); }
+    100% { transform: scale(1); }
+}
+
+@keyframes turn-name-pop {
+    0% { opacity: 0.4; letter-spacing: 0.12em; }
+    100% { opacity: 1; letter-spacing: normal; }
+}
+
+@keyframes coin-up {
+    0% { transform: translateY(0); color: inherit; }
+    35% { transform: translateY(-8px) scale(1.2); color: var(--ok); }
+    100% { transform: translateY(0); color: inherit; }
+}
+
+@keyframes coin-down {
+    0% { transform: translateY(0); color: inherit; }
+    35% { transform: translateY(6px) scale(1.15); color: var(--danger); }
+    100% { transform: translateY(0); color: inherit; }
+}
+
 .anim-fade-in {
     animation: fade-in 0.35s ease-out;
 }
@@ -577,14 +661,31 @@ body.cards-text-only .card-hidden {
     animation: soft-pulse 1.1s ease-in-out infinite;
 }
 
+.anim-banner-flash {
+    animation: banner-flash 0.5s ease-out;
+}
+
+.anim-coin-up {
+    animation: coin-up 0.55s ease-out;
+}
+
+.anim-coin-down {
+    animation: coin-down 0.55s ease-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
     .player-card.their-turn,
     .player-card.is-exchanging,
+    .player-card.turn-arrived,
     .anim-fade-in,
     .anim-deal,
     .anim-reveal,
     .anim-pulse,
-    .phase-box,
+    .anim-banner-flash,
+    .anim-coin-up,
+    .anim-coin-down,
+    .anim-turn-swap strong,
+    .phase-box.is-entering,
     .exchange-pick {
         animation: none !important;
         transition: none !important;

@@ -248,19 +248,23 @@ button:disabled {
     margin-top: 6px;
 }
 
+/* One control around all live cards: gap stays, outline wraps the group */
 button.card-toggle-hide {
     display: inline-flex;
-    padding: 0;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 2px;
     margin: 0;
     border: none;
     background: transparent;
     cursor: pointer;
     line-height: 0;
+    border-radius: 4px;
 }
 
-button.card-toggle-hide:hover .card-slot,
-button.card-toggle-hide:hover .card-art,
-button.card-toggle-hide:hover .card-hidden {
+button.card-toggle-hide:hover {
     outline: 2px solid var(--text);
     outline-offset: 1px;
 }

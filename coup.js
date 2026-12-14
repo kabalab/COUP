@@ -2529,30 +2529,50 @@ function renderTable(key, game) {
         .join("");
     } else {
       let proofShown = false;
-      cardHtml = cards
-        .map((c, i) => {
-          const rid = `${name}:${i}:${c.role}`;
-          if (c.revealed) {
-            const isNewReveal = !uiMem.revealedIds.has(rid);
-            uiMem.revealedIds.add(rid);
-            return `<div class="${isNewReveal ? "anim-reveal" : "card-revealed-static"}">${cardVisual(c.role, true, true)}</div>`;
-          }
-          const pr = pd.proofReveal;
-          const isProof =
-            !proofShown && pr && pr.player === name && c.role === pr.role;
-          if (isProof) {
-            proofShown = true;
-            return `<div class="proof-card${proofChanged ? " anim-pulse" : " is-proof"}">${cardVisual(c.role, true, false)}</div>`;
-          }
-          const face = cardVisual(c.role, showHiddenFace(game, name), false);
-          // Click your own live cards to hide/show them
-          if (isYou && canToggleHideOwn) {
-            const tip = hideOwnLiveCards ? "Click to show your cards" : "Click to hide your cards";
-            return `<button type="button" class="card-toggle-hide" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">${face}</button>`;
-          }
-          return face;
-        })
-        .join("");
+      const pieces = cards.map((c, i) => {
+        const rid = `${name}:${i}:${c.role}`;
+        if (c.revealed) {
+          const isNewReveal = !uiMem.revealedIds.has(rid);
+          uiMem.revealedIds.add(rid);
+          return {
+            toggle: false,
+            html: `<div class="${isNewReveal ? "anim-reveal" : "card-revealed-static"}">${cardVisual(c.role, true, true)}</div>`
+          };
+        }
+        const pr = pd.proofReveal;
+        const isProof = !proofShown && pr && pr.player === name && c.role === pr.role;
+        if (isProof) {
+          proofShown = true;
+          return {
+            toggle: false,
+            html: `<div class="proof-card${proofChanged ? " anim-pulse" : " is-proof"}">${cardVisual(c.role, true, false)}</div>`
+          };
+        }
+        const face = cardVisual(c.role, showHiddenFace(game, name), false);
+        // Own live cards: one shared click/hover group (gap stays selectable)
+        if (isYou && canToggleHideOwn) {
+          return { toggle: true, html: face };
+        }
+        return { toggle: false, html: face };
+      });
+      const tip = hideOwnLiveCards ? "Click to show your cards" : "Click to hide your cards";
+      let buf = "";
+      const flushToggle = (faces) => {
+        if (!faces.length) return;
+        buf += `<button type="button" class="card-toggle-hide" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">${faces.join("")}</button>`;
+      };
+      let toggleFaces = [];
+      for (const piece of pieces) {
+        if (piece.toggle) {
+          toggleFaces.push(piece.html);
+        } else {
+          flushToggle(toggleFaces);
+          toggleFaces = [];
+          buf += piece.html;
+        }
+      }
+      flushToggle(toggleFaces);
+      cardHtml = buf;
     }
     const leftTag = p.exited ? ' <span class="left-tag">left</span>' : "";
     const bannedTag = game.banned && game.banned[name] ? ' <span class="banned-tag">banned</span>' : "";

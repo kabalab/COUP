@@ -62,6 +62,7 @@ const DEFAULT_SETTINGS = {
   spectatorsSeeCards: false,
   lockSpectatorsAfterStart: false,
   deadCanSeeCards: true,
+  crazyMode: false,
   turnTimerSec: DEFAULT_TIMER,
   challengeTimerSec: DEFAULT_TIMER
 };
@@ -124,12 +125,16 @@ function ensureUiMem(roomKey) {
 function loadPrefs() {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
-    return Object.assign(
-      { lightMode: false, showCardArt: true, compactLog: false },
+    const prefs = Object.assign(
+      { lightMode: false, showCardArt: true, compactLog: false, logW: 0, logH: 0 },
       raw ? JSON.parse(raw) : {}
     );
+    // Drop broken sizes from older resize bugs (too small / full-bleed width)
+    if (prefs.logH > 0 && prefs.logH < 148) prefs.logH = 0;
+    if (prefs.logW > 420) prefs.logW = 0;
+    return prefs;
   } catch (e) {
-    return { lightMode: false, showCardArt: true, compactLog: false };
+    return { lightMode: false, showCardArt: true, compactLog: false, logW: 0, logH: 0 };
   }
 }
 
@@ -337,6 +342,7 @@ async function saveHostDefaultsToAccount(settings) {
     spectatorsSeeCards: !!settings.spectatorsSeeCards,
     lockSpectatorsAfterStart: !!settings.lockSpectatorsAfterStart,
     deadCanSeeCards: settings.deadCanSeeCards !== false,
+    crazyMode: !!settings.crazyMode,
     turnTimerSec: Number(settings.turnTimerSec) || 0,
     challengeTimerSec: Number(settings.challengeTimerSec) || 0
   });
@@ -377,6 +383,19 @@ function buildCourtDeck(doubled) {
   const deck = [];
   for (const role of ROLES) for (let i = 0; i < copies; i++) deck.push(role);
   return shuffle(deck);
+}
+
+function isCrazyMode(game) {
+  return !!gameSettings(game).crazyMode;
+}
+
+function randomRole() {
+  return ROLES[Math.floor(Math.random() * ROLES.length)];
+}
+
+function deckCountLabel(game) {
+  if (isCrazyMode(game)) return "∞";
+  return String(normalizeDeck(game.deck).length);
 }
 
 function livingNames(game) {
@@ -725,6 +744,11 @@ function advanceTurn(game) {
 }
 
 function drawFromDeck(game, n) {
+  if (isCrazyMode(game)) {
+    const drawn = [];
+    for (let i = 0; i < n; i++) drawn.push(randomRole());
+    return drawn;
+  }
   game.deck = normalizeDeck(game.deck);
   const drawn = [];
   for (let i = 0; i < n; i++) {
@@ -735,6 +759,7 @@ function drawFromDeck(game, n) {
 }
 
 function returnToDeck(game, roles) {
+  if (isCrazyMode(game)) return;
   game.deck = normalizeDeck(game.deck);
   for (const r of roles) game.deck.push(r);
   game.deck = shuffle(game.deck);
@@ -750,7 +775,11 @@ function replaceProvenCard(game, playerName, role) {
   const [neu] = drawFromDeck(game, 1);
   if (neu) cards.push({ role: neu, revealed: false });
   player.cards = cards;
-  pushLog(game, `${playerName} shuffles ${ROLE_LABEL[role]} back and draws a new card.`);
+  if (isCrazyMode(game)) {
+    pushLog(game, `${playerName} discards ${ROLE_LABEL[role]} and draws a random card.`);
+  } else {
+    pushLog(game, `${playerName} shuffles ${ROLE_LABEL[role]} back and draws a new card.`);
+  }
 }
 
 function removePlayerFromGame(game, name, reason) {
@@ -1211,13 +1240,14 @@ async function startGame(gameKey) {
     if (seated.length < MIN_PLAYERS || seated.length > max) return;
 
     const seatOrder = seated.slice();
-    // Double deck whenever 7+ players are seated
-    const useDouble = seatOrder.length >= 7;
-    let deck = buildCourtDeck(useDouble);
+    const crazy = isCrazyMode(game);
+    // Double deck whenever 7+ players are seated (ignored in crazy mode)
+    const useDouble = !crazy && seatOrder.length >= 7;
+    let deck = crazy ? [] : buildCourtDeck(useDouble);
 
     for (const name of seatOrder) {
-      const c1 = deck.shift();
-      const c2 = deck.shift();
+      const c1 = crazy ? randomRole() : deck.shift();
+      const c2 = crazy ? randomRole() : deck.shift();
       game.players[name] = {
         status: "alive",
         coins: 2,
@@ -1244,7 +1274,12 @@ async function startGame(gameKey) {
     game.pauseRemainingMs = null;
     game.log = [];
     setDeadline(game, "turn");
-    pushLog(game, `Game started${useDouble ? " with a double deck" : ""}. ${seatOrder[0]} goes first.`);
+    const modeNote = crazy
+      ? " in Crazy mode (infinite random cards)"
+      : useDouble
+        ? " with a double deck"
+        : "";
+    pushLog(game, `Game started${modeNote}. ${seatOrder[0]} goes first.`);
     return game;
   });
   if (!result.committed) alert("Could not start (need 2–max seated players).");
@@ -1260,9 +1295,21 @@ async function hostNewGame(gameKey) {
 
     applyPendingBans(game);
 
-    const keep = (Array.isArray(game.seatOrder) ? game.seatOrder : Object.values(game.seatOrder || [])).slice();
-    for (const name of Object.keys(game.players || {})) {
-      if (game.players[name].status !== "spectating" && !keep.includes(name)) keep.push(name);
+    const prevOrder = Array.isArray(game.seatOrder)
+      ? game.seatOrder.slice()
+      : Object.values(game.seatOrder || []);
+
+    // Rematch seats only people who were playing — not spectators.
+    // Mid-game "Spectate" keeps status eliminated + leftMidGame (no exited);
+    // pure spectators already have status "spectating".
+    const keep = [];
+    for (const name of prevOrder) {
+      const p = game.players?.[name];
+      if (!p) continue;
+      if (game.banned && game.banned[name]) continue;
+      if (p.status === "spectating") continue;
+      if (game.leftMidGame?.[name] && !p.exited) continue;
+      keep.push(name);
     }
 
     game.leftMidGame = {};
@@ -1482,7 +1529,13 @@ function enterBlockPhase(game) {
 }
 
 function afterActionChallengePasses(game) {
-  const action = game.phaseData.action;
+  const pd = game.phaseData;
+  const action = pd.action;
+  // Wrong Assassin challenge by the target: they already paid; no Contessa block.
+  if (action === "assassinate" && pd.challenger && pd.challenger === pd.target) {
+    resolveSuccessfulAction(game);
+    return;
+  }
   if (action === "assassinate" || action === "steal" || action === "foreignAid") enterBlockPhase(game);
   else resolveSuccessfulAction(game);
 }
@@ -1577,6 +1630,7 @@ async function respondChallengeAction(gameKey, challenge) {
       if (pd.responses[n] === "challenge") return false;
     }
     pd.responses[username] = "challenge";
+    pd.challenger = username;
     const actor = pd.actor;
     const role = pd.claimedRole;
     const actLabel = actionShortLabel(pd.action);
@@ -2215,7 +2269,7 @@ function renderLobby() {
     div.innerHTML = `
       <h3>${escapeHtml(game.name || "Game")}</h3>
       <div>${game.started ? "In progress" : "Not started"} · Host: ${escapeHtml(game.host || "?")}</div>
-      <div>${seated.length}/${max} seated${s.allowLargeGame ? " · large game / double deck at 7+" : ""} · Timers ${s.turnTimerSec || 0}/${s.challengeTimerSec || 0}s</div>
+      <div>${seated.length}/${max} seated${s.allowLargeGame ? " · large game / double deck at 7+" : ""}${s.crazyMode ? " · crazy mode" : ""} · Timers ${s.turnTimerSec || 0}/${s.challengeTimerSec || 0}s</div>
       <div>Seated: ${inNames.length ? escapeHtml(inNames.join(", ")) : "none"}</div>
       <div>Spectators: ${specNames.length ? escapeHtml(specNames.join(", ")) : "none"}</div>
       <div class="row">${actions}</div>
@@ -2251,6 +2305,10 @@ function hostSettingsHTML(game) {
         <input type="checkbox" id="setDeadCards" ${s.deadCanSeeCards !== false ? "checked" : ""}>
         Dead players can view cards
       </label>
+      <label class="check">
+        <input type="checkbox" id="setCrazyMode" ${s.crazyMode ? "checked" : ""}>
+        Crazy mode (infinite random cards — no shared deck)
+      </label>
       <label>Turn timer (sec, 0=off)
         <input type="number" id="setTurnTimer" min="0" max="300" value="${Number(s.turnTimerSec) || 0}">
       </label>
@@ -2274,6 +2332,7 @@ function wireHostSettings(key) {
   bind("setSpecCards", (el) => ({ spectatorsSeeCards: el.checked }));
   bind("setLockSpec", (el) => ({ lockSpectatorsAfterStart: el.checked }));
   bind("setDeadCards", (el) => ({ deadCanSeeCards: el.checked }));
+  bind("setCrazyMode", (el) => ({ crazyMode: el.checked }));
   bind("setTurnTimer", (el) => ({ turnTimerSec: Math.max(0, Math.min(300, Number(el.value) || 0)) }));
   bind("setChalTimer", (el) => ({ challengeTimerSec: Math.max(0, Math.min(300, Number(el.value) || 0)) }));
 }
@@ -2315,7 +2374,7 @@ function renderWaitingRoom(key, game) {
 
   root.innerHTML = `
     <h2>${escapeHtml(game.name || "Game")}</h2>
-    <p>Waiting room · Host: ${escapeHtml(game.host || "?")} · ${seated.length}/${effectiveMax(game)} seated${seated.length >= 7 ? " · double deck ready" : ""}</p>
+    <p>Waiting room · Host: ${escapeHtml(game.host || "?")} · ${seated.length}/${effectiveMax(game)} seated${s.crazyMode ? " · crazy mode" : seated.length >= 7 ? " · double deck ready" : ""}</p>
     <p><strong>Seated</strong> <span class="msg">(join order = turn order)</span></p>
     ${seated.map((n, i) => `<div>${i + 1}. ${escapeHtml(n)}${n === username ? " (you)" : ""} ${playerAdminButtons(game, n, isHost)}</div>`).join("") || "<p class='msg'>None</p>"}
     <p><strong>Spectators</strong></p>
@@ -2343,7 +2402,7 @@ function renderWaitingRoom(key, game) {
           }</div>`
         : ""
     }
-    ${isHost ? hostSettingsHTML(game) : `<p class="msg">Large: ${s.allowLargeGame ? "yes" : "no"} · Spec cards: ${s.spectatorsSeeCards ? "yes" : "no"} · Lock specs after start: ${s.lockSpectatorsAfterStart ? "yes" : "no"} · Dead cards: ${s.deadCanSeeCards !== false ? "yes" : "no"} · Timers ${s.turnTimerSec}/${s.challengeTimerSec}s</p>`}
+    ${isHost ? hostSettingsHTML(game) : `<p class="msg">Large: ${s.allowLargeGame ? "yes" : "no"} · Spec cards: ${s.spectatorsSeeCards ? "yes" : "no"} · Lock specs after start: ${s.lockSpectatorsAfterStart ? "yes" : "no"} · Dead cards: ${s.deadCanSeeCards !== false ? "yes" : "no"} · Crazy: ${s.crazyMode ? "yes" : "no"} · Timers ${s.turnTimerSec}/${s.challengeTimerSec}s</p>`}
     ${
       isHost && eligibleHostNames(game).some((n) => n !== username)
         ? `<div class="row">Transfer host to
@@ -2473,6 +2532,7 @@ function renderTable(key, game) {
   let html = `<h2>${escapeHtml(game.name)}</h2>`;
   html += `<div class="phase-banner ${game.paused ? "is-paused" : ""}${phaseChanged ? " anim-banner-flash" : ""}">${escapeHtml(statusText)}</div>`;
   html += `<div class="turn-line${turnChanged ? " anim-turn-swap" : ""}">Turn: <strong>${escapeHtml(game.turn || "")}</strong></div>`;
+  html += `<div class="deck-count">Court deck: <strong>${escapeHtml(deckCountLabel(game))}</strong>${isCrazyMode(game) ? " <span class=\"msg\">(crazy mode)</span>" : ""}</div>`;
   html += `<div id="turnTimerDisplay" class="timer"></div>`;
   if (isHost && game.phase !== "gameOver") {
     html += `<div class="row"><button type="button" id="btnTogglePause">${game.paused ? "Resume game" : "Pause game"}</button></div>`;
@@ -2495,7 +2555,31 @@ function renderTable(key, game) {
   if (phaseHtml) html += `<div class="phase-box${phaseChanged ? " is-entering" : ""}">${phaseHtml}</div>`;
   if (!isSpectator && !isDead && !(me && me.exited)) html += renderAutoPassBox(game);
 
-  html += `<div class="player-row">`;
+  let log = normalizeLog(game.log);
+  if (userPrefs.compactLog) {
+    log = log.filter((entry) => logLineImportant(entry));
+  }
+  const logW = clampLogWidth(userPrefs.logW);
+  const logH = clampLogHeight(userPrefs.logH);
+  const logStyleParts = [`--log-panel-w:${logW}px`, `height:${logH}px`];
+  const logStyle = ` style="${logStyleParts.join(";")}"`;
+
+  html += `<div class="table-board" style="--log-panel-w:${logW}px">`;
+  html += `<aside class="log-panel${userPrefs.compactLog ? " compact" : ""}"${logStyle}>
+    <div class="log-panel-body">
+      <div class="log-panel-head">
+        <strong>Event log</strong>
+        <span class="deck-count-inline">Deck: ${escapeHtml(deckCountLabel(game))}</span>
+      </div>
+      <div class="log ${userPrefs.compactLog ? "compact" : ""}">${log
+        .slice()
+        .reverse()
+        .map((entry) => `<div>${escapeHtml(logLineText(entry))}</div>`)
+        .join("")}</div>
+    </div>
+    <div class="log-resize-handle" title="Drag to resize" role="separator" aria-orientation="horizontal" aria-label="Resize event log"></div>
+  </aside>`;
+  html += `<div class="table-players"><div class="player-row">`;
   const order = Array.isArray(game.seatOrder) ? game.seatOrder : Object.values(game.seatOrder || {});
   const exchangingNow = game.phase === "exchange" && Array.isArray(pd.exchangePool);
   const canToggleHideOwn = !!(me && me.status === "alive" && !me.exited);
@@ -2582,7 +2666,7 @@ function renderTable(key, game) {
       <div class="cards-row">${cardHtml || "—"}</div>
     </div>`;
   }
-  html += `</div>`;
+  html += `</div></div></div>`;
 
   uiMem.phaseSig = phaseSig;
   uiMem.turn = game.turn || "";
@@ -2621,19 +2705,11 @@ function renderTable(key, game) {
     }
   }
 
-  let log = normalizeLog(game.log);
-  if (userPrefs.compactLog) {
-    log = log.filter((entry) => logLineImportant(entry));
-  }
-  html += `<div class="log ${userPrefs.compactLog ? "compact" : ""}">${log
-    .slice()
-    .reverse()
-    .map((entry) => `<div>${escapeHtml(logLineText(entry))}</div>`)
-    .join("")}</div>`;
-
   html += `<div class="row"><button type="button" id="btnLeaveRoom" data-game-key="${escapeHtml(key)}">Leave game</button></div>`;
 
   table.innerHTML = html;
+
+  wireLogPanelResize(table);
 
   document.getElementById("togglePeek")?.addEventListener("change", (e) => {
     peekOthers = e.target.checked;
@@ -2657,6 +2733,106 @@ function renderTable(key, game) {
   wireAutoPass();
   wirePhaseButtons(key, game);
   tickTimers();
+}
+
+const LOG_MIN_W = 180;
+const LOG_MAX_W = 420;
+const LOG_MIN_H = 168;
+const LOG_DEFAULT_W = 260;
+const LOG_DEFAULT_H = 220;
+
+function clampLogWidth(w) {
+  const n = Number(w) || 0;
+  if (n <= 0) return LOG_DEFAULT_W;
+  return Math.min(LOG_MAX_W, Math.max(LOG_MIN_W, Math.round(n)));
+}
+
+function clampLogHeight(h) {
+  const n = Number(h) || 0;
+  const maxH = Math.max(LOG_MIN_H, Math.floor(window.innerHeight * 0.7));
+  if (n <= 0) return LOG_DEFAULT_H;
+  return Math.min(maxH, Math.max(LOG_MIN_H, Math.round(n)));
+}
+
+function logBoardIsStacked(board) {
+  if (!board) return true;
+  if (window.matchMedia && window.matchMedia("(max-width: 860px)").matches) return true;
+  const players = board.querySelector(".table-players");
+  const panel = board.querySelector(".log-panel");
+  if (!players || !panel) return true;
+  return players.offsetTop > panel.offsetTop + 8;
+}
+
+function syncLogBoardStackedClass(board) {
+  if (!board) return false;
+  const stacked = logBoardIsStacked(board);
+  board.classList.toggle("is-log-stacked", stacked);
+  return stacked;
+}
+
+function wireLogPanelResize(table) {
+  const panel = table.querySelector(".log-panel");
+  const handle = table.querySelector(".log-resize-handle");
+  const board = table.querySelector(".table-board");
+  if (!panel || !handle || !board) return;
+
+  const applySize = (w, h) => {
+    const cw = clampLogWidth(w);
+    const ch = clampLogHeight(h);
+    board.style.setProperty("--log-panel-w", `${cw}px`);
+    panel.style.setProperty("--log-panel-w", `${cw}px`);
+    panel.style.height = `${ch}px`;
+    return { w: cw, h: ch };
+  };
+
+  applySize(userPrefs.logW, userPrefs.logH);
+  syncLogBoardStackedClass(board);
+  requestAnimationFrame(() => syncLogBoardStackedClass(board));
+
+  const persist = (w, h) => {
+    const nextW = clampLogWidth(w);
+    const nextH = clampLogHeight(h);
+    if (nextW === userPrefs.logW && nextH === userPrefs.logH) return;
+    userPrefs.logW = nextW;
+    userPrefs.logH = nextH;
+    savePrefs();
+  };
+
+  const onPointerDown = (e) => {
+    if (e.button != null && e.button !== 0) return;
+    e.preventDefault();
+    handle.setPointerCapture?.(e.pointerId);
+    handle.classList.add("is-dragging");
+    const stacked = syncLogBoardStackedClass(board);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startW = clampLogWidth(userPrefs.logW || panel.offsetWidth);
+    const startH = clampLogHeight(panel.offsetHeight);
+    let curW = startW;
+    let curH = startH;
+
+    const onMove = (ev) => {
+      const dy = ev.clientY - startY;
+      curH = clampLogHeight(startH + dy);
+      if (!stacked) {
+        curW = clampLogWidth(startW + (ev.clientX - startX));
+      }
+      applySize(curW, curH);
+    };
+    const onUp = () => {
+      handle.classList.remove("is-dragging");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      syncLogBoardStackedClass(board);
+      persist(curW, curH);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  handle.addEventListener("pointerdown", onPointerDown);
 }
 
 function renderPhaseControls(key, game, isSpectator, isDead, opts = {}) {

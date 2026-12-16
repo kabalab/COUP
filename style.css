@@ -311,6 +311,120 @@ button.card-toggle-hide:hover {
     );
 }
 
+.table-board {
+    --log-panel-w: 260px;
+    display: grid;
+    grid-template-columns: minmax(180px, var(--log-panel-w)) minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+    margin-top: 10px;
+}
+
+.log-panel {
+    width: 100%;
+    min-width: 0;
+    min-height: 168px;
+    max-height: 70vh;
+    box-sizing: border-box;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    padding: 8px 10px 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: visible;
+}
+
+.log-panel.compact {
+    min-height: 148px;
+}
+
+.log-panel-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+
+.log-panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 6px;
+    font-size: 0.9rem;
+    flex: 0 0 auto;
+}
+
+.deck-count {
+    margin: 4px 0;
+    font-size: 0.95rem;
+}
+
+.deck-count-inline {
+    color: var(--muted);
+    font-size: 0.8rem;
+}
+
+.log-resize-handle {
+    flex: 0 0 18px;
+    height: 18px;
+    margin: 2px -10px 0;
+    cursor: nwse-resize;
+    touch-action: none;
+    position: relative;
+    user-select: none;
+    background: transparent;
+    z-index: 2;
+}
+
+.log-resize-handle::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 40px;
+    height: 4px;
+    margin: -2px 0 0 -20px;
+    border-radius: 2px;
+    background: var(--border);
+}
+
+.log-resize-handle::after {
+    content: "";
+    position: absolute;
+    right: 8px;
+    bottom: 3px;
+    width: 10px;
+    height: 10px;
+    border-right: 2px solid var(--border);
+    border-bottom: 2px solid var(--border);
+}
+
+.log-resize-handle:hover::before,
+.log-resize-handle.is-dragging::before {
+    background: var(--text);
+}
+
+.log-resize-handle:hover::after,
+.log-resize-handle.is-dragging::after {
+    border-color: var(--text);
+}
+
+.table-board.is-log-stacked .log-resize-handle {
+    cursor: ns-resize;
+}
+
+.table-board.is-log-stacked .log-resize-handle::after {
+    display: none;
+}
+
+.table-players {
+    min-width: 0;
+}
+
 .log,
 .chat-messages {
     max-height: 140px;
@@ -322,6 +436,14 @@ button.card-toggle-hide:hover {
     margin-top: 8px;
 }
 
+.log-panel .log {
+    flex: 1 1 auto;
+    margin-top: 0;
+    max-height: none;
+    min-height: 48px;
+    overflow-y: auto;
+}
+
 #chatPanel.in-game .chat-messages {
     max-height: min(280px, 32vh);
 }
@@ -331,11 +453,30 @@ button.card-toggle-hide:hover {
     font-size: 0.75rem;
 }
 
+.log-panel .log.compact {
+    max-height: none;
+    font-size: 0.75rem;
+}
+
 .log div,
 .chat-messages div {
     background: transparent;
     width: auto;
     margin-bottom: 4px;
+}
+
+@media (max-width: 860px) {
+    .table-board {
+        grid-template-columns: 1fr;
+    }
+
+    .table-board .log-resize-handle {
+        cursor: ns-resize;
+    }
+
+    .table-board .log-resize-handle::after {
+        display: none;
+    }
 }
 
 .chat-box {
